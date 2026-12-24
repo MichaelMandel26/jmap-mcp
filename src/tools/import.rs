@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::{
     MailServer, Stop,
     approve::{MAX_QUESTION, describe, named, readers},
-    calendar::{CalContext, CalendarInfo, all_occurrences, event_view},
+    calendar::{CalContext, CalendarInfo, all_occurrences, event_view, repetition},
     contacts::{BookInfo, ContactsContext, card_view},
     dialog::Dialog,
     json,
@@ -216,6 +216,10 @@ fn diff(old: &Value, new: &Value) -> Map<String, Value> {
         if new.get(*k).is_none() && old.get(*k).is_some_and(|v| !v.is_null()) {
             patch.insert((*k).to_string(), Value::Null);
         }
+    }
+    // A task has a due date or a duration, not both.
+    if new.get("due").is_some() && old.get("duration").is_some_and(|v| !v.is_null()) {
+        patch.insert("duration".into(), Value::Null);
     }
     patch
 }
@@ -447,6 +451,14 @@ impl MailServer {
 /// Left free in a question for the line about what happens without it.
 const OTHERS_ROOM: usize = 200;
 
+/// Stalwart does not translate the repetition of a task without a start, so an import would lose it.
+fn repeats_without_start(ev: &Value) -> bool {
+    is_task(ev) && ev["start"].is_null() && repetition(ev).is_some()
+}
+
+const REPEATS_WITHOUT_START: &str =
+    "a repeating task without a start cannot be imported: tell the user";
+
 /// Why something in a calendar file is not an event of its own. It has the UID of the event it is
 /// about, and must not take its place.
 fn not_an_event(ev: &Value) -> Option<&'static str> {
@@ -454,6 +466,9 @@ fn not_an_event(ev: &Value) -> Option<&'static str> {
         return Some(
             "this changes or cancels one date of a repeating event, which cannot be imported: tell the user",
         );
+    }
+    if repeats_without_start(ev) {
+        return Some(REPEATS_WITHOUT_START);
     }
     let reply = ev["method"]
         .as_str()
@@ -738,6 +753,12 @@ async fn plan_event(
     if is_task(&old) != is_task(&ev) {
         return Ok(Step::Report(
             json!({"kind": "event", "action": "skipped", "reason": "something else in the calendar has the identifier of this one",
+            "title": ev["title"], "event": event_view(&old, names, false)}),
+        ));
+    }
+    if repeats_without_start(&old) {
+        return Ok(Step::Report(
+            json!({"kind": "event", "action": "skipped", "reason": REPEATS_WITHOUT_START,
             "title": ev["title"], "event": event_view(&old, names, false)}),
         ));
     }

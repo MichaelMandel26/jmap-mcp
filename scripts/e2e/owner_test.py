@@ -112,6 +112,10 @@ def vevent(title, start, extra="", uid="trip-1@example.org"):
         "ATTENDEE:mailto:alice@example.test", *[x for x in extra.split("|") if x], *alarm, "END:VEVENT"]
 
 
+def vtodo(uid, *more):
+    return ["BEGIN:VTODO", f"UID:{uid}", "DTSTAMP:20261201T080000Z", f"SUMMARY:{uid}", *more, "END:VTODO"]
+
+
 def ics(*events):
     return "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//t//t//EN", "METHOD:REQUEST", *[l for e in events for l in e], "END:VCALENDAR", ""])
 
@@ -234,7 +238,9 @@ def main():
         ("Long", "Two long changes", ics(vevent("Trip", "20270112T100000Z", "SEQUENCE:9|DESCRIPTION:" + "a" * 6000), vevent("Second", "20270203T100000Z", "SEQUENCE:9|DESCRIPTION:" + "b" * 6000, uid="trip-0@example.org"))),
         # Two files: a series, and the cancellation of one of its dates.
         ("Series", "One date less", [ics(vevent("Choir", "20270107T100000Z", "RRULE:FREQ=WEEKLY", uid="choir@example.org")),
-            ics(vevent("Choir", "20270114T100000Z", "RECURRENCE-ID:20270114T100000Z|STATUS:CANCELLED", uid="choir@example.org")).replace("METHOD:REQUEST", "METHOD:CANCEL")])])
+            ics(vevent("Choir", "20270114T100000Z", "RECURRENCE-ID:20270114T100000Z|STATUS:CANCELLED", uid="choir@example.org")).replace("METHOD:REQUEST", "METHOD:CANCEL")]),
+        ("Tasks", "Two new", ics(vtodo("Pay", "DTSTART:20270110T100000Z", "DURATION:P1D"), vtodo("Sweep", "DUE:20270111T100000Z", "RRULE:FREQ=WEEKLY"))),
+        ("Tasks again", "Changed, and an event in the place of a task", ics(vtodo("Pay", "SEQUENCE:1", "DTSTART:20270110T100000Z", "DUE:20270113T100000Z"), vevent("Water", "20270111T100000Z", uid="Water")))])
 
     # An app password with any permission too many stops the server at once.
     for name, f in (("full", full), ("smtp", app_password(base, "smtp", SAFE + ["emailSend"])[0])):
@@ -287,6 +293,13 @@ def main():
     d = m.call("create_draft", {"to": ["bob@example.test"], "subject": "Hi", "body": "Draft"})
     ok(d)
     ok(m.call("update_emails", {"ids": [mails[0]], "read": True}))
+    ok(m.call("update_emails", {"ids": mails[:2], "add_labels": ["To-Pay", "work/a~b"]}))
+    ok(m.call("update_emails", {"ids": [mails[1]], "remove_labels": ["to-pay"]}))
+    r = ok(m.call("search_emails", {"label": "TO-PAY"}))["emails"]
+    assert [(e["id"], e["labels"]) for e in r] == [(mails[0], ["to-pay", "work/a~b"])], r
+    assert ok(m.call("get_email", {"id": mails[1]}))["labels"] == ["work/a~b"]
+    for bad in ("$junk", "two words", ""):
+        refused(m.call("update_emails", {"ids": [mails[1]], "add_labels": [bad]}), "cannot be a label")
     ok(m.call("delete_emails", {"ids": [mails[0]]}))
     refused(m.call("delete_emails", {"ids": [mails[0]], "permanent": True}), "permanently")
     ok(m.call("whats_new", {}))
@@ -472,6 +485,14 @@ def main():
     assert [t["title"] for t in listed(calendar="Work")] == ["Slides"], listed(calendar="Work")
     r = ok(m.call("search_events", {"calendar": "Work", "after": "2027-01-01", "before": "2027-02-01"}))["events"]
     assert sorted(e["title"] for e in r) == ["Slides", "Standup"], r
+    # Tasks in emails.
+    got = [(x["action"], x.get("title")) for x in ok(m.call("import_from_email", {"email_id": mails[13]}))["results"]]
+    assert sorted(got, key=str) == [("created", None), ("skipped", "Sweep")] and not listed(text="Sweep"), got
+    got = sorted(x["action"] for x in ok(u.call("import_from_email", {"email_id": mails[14]}, on_request=answer(True)))["results"])
+    assert got == ["skipped", "updated"] and "Change the task" in asked[-1], (got, asked[-1])
+    pay = listed(text="Pay")[0]
+    raw = jmap(base, OWNER, PW, ("CalendarEvent/get", {"accountId": acct, "ids": [pay["id"]]}))[0]["list"][0]
+    assert raw["due"] == "2027-01-13T10:00:00" and not raw.get("duration"), raw
     print("ok: tasks can be listed, added and done, and changed with the user's yes")
 
     # A calendar that others read is a way out for the content of mail.

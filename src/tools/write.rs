@@ -27,7 +27,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool::<UpdateInput>(
             "update_emails",
-            "Mark emails as read or unread, flagged or unflagged.".into(),
+            "Mark emails as read or unread, flagged or unflagged, and add or remove labels. A label is one word such as invoice or to-pay (kept in lower case); emails show the labels they have. An email can have several and stays in its folder.".into(),
             ToolAnnotations::with_title("Update flags").idempotent(true).destructive(false),
         ),
         tool::<MoveInput>(
@@ -75,6 +75,53 @@ pub struct UpdateInput {
     /// true to flag, false to unflag
     #[serde(default)]
     pub flagged: Option<bool>,
+    /// Labels to add
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+    /// Labels to remove
+    #[serde(default)]
+    pub remove_labels: Vec<String>,
+}
+
+const MAX_LABELS: usize = 20;
+
+/// The keyword for a label. Keywords that begin with $ are left alone: they mark spam, drafts and
+/// the like, and the mail server learns from some of them.
+pub(super) fn label(name: &str) -> Result<String, Stop> {
+    let name = name.trim();
+    let word = |c: char| c.is_ascii_graphic() && !"(){]%*\"\\".contains(c);
+    if name.is_empty() || name.len() > 100 || name.starts_with('$') || !name.chars().all(word) {
+        return Err(Stop::msg(format!(
+            "{} cannot be a label: use one word of up to 100 letters a to z, digits, dashes or underscores",
+            super::approve::quoted(name)
+        )));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+/// The changes to the labels of an email, as a JMAP patch.
+fn label_patch(add: &[String], remove: &[String]) -> Result<Map<String, Value>, Stop> {
+    if add.len() + remove.len() > MAX_LABELS {
+        return Err(Stop::msg(format!("at most {MAX_LABELS} labels at once")));
+    }
+    let mut patch = Map::new();
+    for (names, value) in [(add, Value::Bool(true)), (remove, Value::Null)] {
+        for name in names {
+            let l = label(name)?;
+            // A path in the email: / and ~ inside a name are written differently.
+            let path = format!("keywords/{}", l.replace('~', "~0").replace('/', "~1"));
+            if patch
+                .insert(path, value.clone())
+                .is_some_and(|before| before != value)
+            {
+                return Err(Stop::msg(format!(
+                    "the label {} is both added and removed",
+                    super::approve::quoted(&l)
+                )));
+            }
+        }
+    }
+    Ok(patch)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -515,7 +562,7 @@ impl MailServer {
         input: UpdateInput,
     ) -> Result<CallToolResult, Stop> {
         check_ids(&input.ids)?;
-        let mut patch = Map::new();
+        let mut patch = label_patch(&input.add_labels, &input.remove_labels)?;
         let kw = |v: bool| if v { Value::Bool(true) } else { Value::Null };
         if let Some(r) = input.read {
             patch.insert("keywords/$seen".into(), kw(r));
@@ -524,7 +571,7 @@ impl MailServer {
             patch.insert("keywords/$flagged".into(), kw(f));
         }
         if patch.is_empty() {
-            return Err(Stop::msg("set read and/or flagged"));
+            return Err(Stop::msg("set read, flagged, add_labels or remove_labels"));
         }
         let m = self.mail(d, input.account.as_deref()).await?;
         json(&m.patch_emails(&input.ids, Value::Object(patch)).await?)
@@ -973,6 +1020,20 @@ fn addrs(list: &[EmailAddress]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels() {
+        assert_eq!(label(" To-Pay ").ok().unwrap(), "to-pay");
+        for bad in ["", "$junk", "\\seen", "two words", "a*", "grün"] {
+            assert!(label(bad).is_err(), "{bad}");
+        }
+        let l = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            Value::Object(label_patch(&l(&["a/b", "A/B"]), &l(&["c~"])).ok().unwrap()),
+            json!({"keywords/a~1b": true, "keywords/c~0": null})
+        );
+        assert!(label_patch(&l(&["a"]), &l(&["A"])).is_err());
+    }
 
     #[test]
     fn addresses() {

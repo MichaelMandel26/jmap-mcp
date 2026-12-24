@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{
     MailServer, Stop,
     approve::{describe, named, readers},
-    calendar::{CalContext, all_occurrences, recurrence_text},
+    calendar::{CalContext, repetition},
     dialog::Dialog,
     json, read_only, tool,
 };
@@ -239,7 +239,7 @@ pub fn task_view(task: &Value, cals: &HashMap<String, String>, full: bool) -> Va
     if let Some(l) = local(task, "start") {
         v["start"] = jscal::display_local(&jscal::local_string(&l), time(task, l).all_day).into();
     }
-    if let Some(r) = recurrence_text(task) {
+    if let Some(r) = repetition(task) {
         v["recurrence"] = r.into();
     }
     if let Some(p) = task["priority"].as_u64().and_then(priority_name) {
@@ -309,6 +309,11 @@ fn change_due(old: &Value, patch: &mut Map<String, Value>, due: Option<Start>) -
         } else {
             "this task starts at a time: give due with a time, as YYYY-MM-DDTHH:MM"
         }));
+    }
+    if start.time_zone.is_none() && due.time_zone.is_some() && !due.all_day {
+        return Err(Stop::msg(
+            "this task has no time zone: give due as YYYY-MM-DDTHH:MM without one",
+        ));
     }
     let local = match (due.utc(), start.time_zone.as_deref()) {
         (Some(utc), Some(z)) if !due.all_day => utc.with_timezone(&jscal::tz(z)?).naive_local(),
@@ -544,7 +549,7 @@ impl MailServer {
         let mut tasks = Vec::new();
         for id in &input.ids {
             let t = task(&c, id).await?;
-            if !all_occurrences(&t).is_empty() {
+            if repetition(&t).is_some() {
                 return Err(Stop::msg(format!(
                     "the task {} repeats, and marking it here would mark every date: nothing was done. The user can mark a single date in their own program",
                     named(t["title"].as_str().unwrap_or_default())
@@ -626,7 +631,7 @@ impl MailServer {
             let msg = format!(
                 "Change the task {}{}?{}\n{changes}",
                 named(old["title"].as_str().unwrap_or_default()),
-                all_occurrences(&old),
+                super::calendar::all_occurrences(&old),
                 readers(&c.read_by_others().await?, &old, "calendarIds"),
             );
             d.approve("confirm_update_task", &msg, "Changing a task")
@@ -700,6 +705,19 @@ mod tests {
             let due = parse_due(wrong, Some("Europe/Berlin")).unwrap();
             assert!(changed(old.clone(), Some(due)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_task_without_a_zone_takes_no_time_in_one() {
+        let old = json!({"start": "2027-01-10T10:00:00"});
+        let at = |zone| {
+            changed(
+                old.clone(),
+                Some(parse_due("2027-01-13T10:00", zone).unwrap()),
+            )
+        };
+        assert!(at(Some("Europe/Berlin")).is_err());
+        assert_eq!(at(None).unwrap(), json!({"due": "2027-01-13T10:00:00"}));
     }
 
     #[test]

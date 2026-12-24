@@ -36,7 +36,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<SearchInput>(
             "search_emails",
-            format!("Search emails by text, sender, recipient, subject, mailbox, date range, unread or flagged state, attachments and size. Returns compact summaries (id, thread, date, from, subject, preview, flags, attachment count) with pagination.{UNTRUSTED}"),
+            format!("Search emails by text, sender, recipient, subject, mailbox, date range, unread or flagged state, label, attachments and size. Returns compact summaries (id, thread, date, from, subject, preview, flags, labels, attachment count) with pagination.{UNTRUSTED}"),
             read_only("Search emails"),
         ),
         tool::<GetEmailInput>(
@@ -219,6 +219,9 @@ pub struct SearchInput {
     /// true for flagged emails only, false for unflagged only
     #[serde(default)]
     pub flagged: Option<bool>,
+    /// Only emails with this label
+    #[serde(default)]
+    pub label: Option<String>,
     /// Only emails with attachments
     #[serde(default)]
     pub has_attachment: bool,
@@ -476,6 +479,9 @@ impl MailServer {
         };
         keyword("$seen", input.unread, true);
         keyword("$flagged", input.flagged, false);
+        if let Some(l) = non_empty(&input.label) {
+            conds.push(json!({"hasKeyword": super::write::label(l)?}));
+        }
         let filter = if conds.len() > 1 {
             json!({"operator": "AND", "conditions": conds})
         } else {
