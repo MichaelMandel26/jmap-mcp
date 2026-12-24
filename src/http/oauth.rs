@@ -817,11 +817,16 @@ async fn finish_callback(
             }
         };
     if let Some(o) = &app.owner {
-        // The token is dropped here: it only proved who signed in. The sign-in itself must have
-        // been for the owner too: one from before the owner was set may be with any mail server.
+        let server = match o.discover(&app.env).await {
+            Ok(s) => s.meta.issuer,
+            Err(e) => {
+                tracing::warn!("the owner's mail server cannot be reached: {e:#}");
+                return redirect_error(p, base, "server_error", "the mail server is unavailable");
+            }
+        };
+        // The token is dropped here: it only proved who signed in.
         let Some(id) = identity
-            .filter(|_| o.is(&p.email))
-            .filter(|i| i.verified_email.as_deref().is_some_and(|e| o.is(e)))
+            .filter(|i| o.proven(&p.email, &p.issuer, &server, i.verified_email.as_deref()))
         else {
             tracing::warn!(issuer = %p.issuer, "somebody other than the owner signed in");
             return redirect_error(

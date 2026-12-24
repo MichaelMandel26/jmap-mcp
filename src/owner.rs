@@ -61,11 +61,19 @@ impl Owner {
     /// without an owner, or as an earlier one, never opens this mailbox. Claude Code's have their
     /// own, so that they end when it is no longer allowed.
     pub fn user_issuer(&self, redirect_uri: &str) -> String {
-        if redirect_uri == CLAUDE_REDIRECT {
-            format!("owner:{}", self.email)
+        let kind = if redirect_uri == CLAUDE_REDIRECT {
+            "owner"
         } else {
-            format!("owner-claude-code:{}", self.email)
-        }
+            "owner-claude-code"
+        };
+        format!("{kind}:{}:{}", self.email, self.server)
+    }
+
+    /// Whether a finished sign-in proves that this is the owner: it was started for them, it went
+    /// to their mail server, and that server confirmed their address. The first two do not follow
+    /// from the last: a sign-in from before the owner was set may be with any mail server.
+    pub fn proven(&self, typed: &str, asked: &str, server: &str, confirmed: Option<&str>) -> bool {
+        self.is(typed) && asked == server && confirmed.is_some_and(|e| self.is(e))
     }
 
     /// Whether sign-ins stored under this issuer open the mailbox.
@@ -173,6 +181,20 @@ mod tests {
         assert!(!with.accepts("https://mail.example.com"));
         let other = Owner::new("x@b.c", server(), "p".into(), true);
         assert!(!other.accepts(&web) && !other.accepts(&code));
+        let moved = Url::parse("https://other.example.com").unwrap();
+        assert!(!Owner::new("a@b.c", moved, "p".into(), true).accepts(&web));
+    }
+
+    #[test]
+    fn who_is_the_owner() {
+        let server = Url::parse("https://mail.example.com").unwrap();
+        let o = Owner::new("a@b.c", server, "p".into(), false);
+        let (own, evil) = ("https://mail.example.com", "https://evil.test");
+        assert!(o.proven("a@b.c", own, own, Some("A@b.c")));
+        assert!(!o.proven("a@b.c", evil, own, Some("a@b.c")));
+        assert!(!o.proven("x@evil.test", own, own, Some("a@b.c")));
+        assert!(!o.proven("a@b.c", own, own, Some("x@b.c")));
+        assert!(!o.proven("a@b.c", own, own, None));
     }
 
     #[test]

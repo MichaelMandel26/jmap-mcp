@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Account, MailServer, Stop,
-    approve::{Place, describe, named},
+    approve::{Place, describe, named, readers},
     calendar::{CalContext, set_error_text},
     dialog::Dialog,
     json, read_only, tool,
@@ -511,12 +511,7 @@ impl ContactsContext {
 
     /// Contacts having one of these email addresses (case-insensitive). The server's email
     /// filter goes through the full-text index, which servers such as Stalwart update a few
-    /// seconds after a write, so contacts not found that way are looked for by listing them.
-    pub async fn with_emails(&self, emails: &[String]) -> anyhow::Result<Vec<Value>> {
-        self.with_emails_in(&self.id.clone(), emails).await
-    }
-
-    /// Like with_emails, in one account.
+    /// seconds after a write, so contacts not found that way are looked for by listing them, in one account.
     pub async fn with_emails_in(
         &self,
         account: &str,
@@ -1334,12 +1329,25 @@ impl MailServer {
         }
         if !patch.is_empty() {
             if super::policy::LOCKED {
+                let changes = describe(&card, &patch);
+                if changes.is_empty() {
+                    return Err(Stop::msg(
+                        "the contact is already like that: nothing to change",
+                    ));
+                }
+                let shared = c
+                    .books()
+                    .await?
+                    .into_iter()
+                    .filter(|b| b.place().others)
+                    .map(|b| b.id)
+                    .collect();
                 d.approve(
                     "confirm_update_contact",
                     &format!(
-                        "Change the contact {}?\n{}",
+                        "Change the contact {}?{}\n{changes}",
                         named(&card_name(&card)),
-                        describe(&card, &patch)
+                        readers(&shared, &card, "addressBookIds"),
                     ),
                     "Changing a contact",
                 )
@@ -1390,7 +1398,7 @@ impl MailServer {
             c.acct.email,
             lines.join("\n")
         );
-        d.confirm_or_arg(
+        d.approve_or_arg(
             "confirm_delete_contact",
             &msg,
             input.confirm,
@@ -1465,6 +1473,12 @@ impl MailServer {
             );
         }
         let calendar = cal.calendar(None).await?;
+        // No question here: the contact is already saved, and asking would run the call again.
+        if super::policy::LOCKED && calendar.place().others {
+            return Ok(
+                json!({"created": false, "reason": "other people can read the default calendar: use create_event, which asks the user"}),
+            );
+        }
         let ev = json!({
             "@type": "Event",
             "calendarIds": {calendar.id.clone(): true},
@@ -1479,7 +1493,6 @@ impl MailServer {
         if let Some(y) = date["year"].as_u64() {
             ev["description"] = format!("Born {y}").into();
         }
-        d.approve_place(calendar.place(), &ev).await?;
         let id = cal.create(ev).await?;
         Ok(
             json!({"created": true, "id": id, "calendar": calendar.name, "title": title, "first": first.format("%Y-%m-%d").to_string()}),

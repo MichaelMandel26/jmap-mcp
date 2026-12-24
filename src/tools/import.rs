@@ -11,10 +11,11 @@ use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{
     MailServer, Stop,
-    approve::{describe, named},
+    approve::{describe, named, readers},
     calendar::{CalContext, CalendarInfo, event_view},
     contacts::card_view,
     dialog::Dialog,
@@ -168,6 +169,7 @@ const RESET: &[&str] = &[
     "description",
     "locations",
     "virtualLocations",
+    "recurrenceRule",
     "recurrenceRules",
     "excludedRecurrenceRules",
     "recurrenceOverrides",
@@ -283,6 +285,7 @@ impl MailServer {
                 .into_iter()
                 .map(|c| (c.id, c.name))
                 .collect();
+            let shared = cal.read_by_others().await?;
             let blobs = copy_blobs(&cal.acct.client, &m.id, &cal.id, &cal_parts).await?;
             let mut r = Request::new();
             let p = r.invoke(
@@ -299,7 +302,8 @@ impl MailServer {
                     results.push(json!({"file": part.name, "action": "skipped", "reason": "no event could be read from this file"}));
                     continue;
                 }
-                for ev in events {
+                for (i, mut ev) in events.into_iter().enumerate() {
+                    ensure_uid(&mut ev, blob, i);
                     let out = import_event(
                         d,
                         &cal,
@@ -307,6 +311,7 @@ impl MailServer {
                         ev,
                         input.reminders_minutes.as_deref(),
                         &names,
+                        &shared,
                     )
                     .await?;
                     results.push(out);
@@ -345,7 +350,7 @@ impl MailServer {
                     results.push(json!({"file": part.name, "action": "skipped", "reason": "no contact could be read from this file"}));
                     continue;
                 }
-                for mut card in cards {
+                for (i, mut card) in cards.into_iter().enumerate() {
                     if let Some(o) = card.as_object_mut() {
                         o.retain(|k, v| {
                             !v.is_null()
@@ -361,9 +366,17 @@ impl MailServer {
                         .flat_map(|e| e.values())
                         .filter_map(|e| e["address"].as_str().map(str::to_owned))
                         .collect();
-                    if let Some(existing) = con.with_emails(&emails).await?.into_iter().next() {
+                    ensure_uid(&mut card, blob, i);
+                    let known = if emails.is_empty() {
+                        let filter = json!({"uid": card["uid"]});
+                        let (ids, _) = con.query_in(&book.account, filter, 5).await?;
+                        con.cards(&ids).await?
+                    } else {
+                        con.with_emails_in(&book.account, &emails).await?
+                    };
+                    if let Some(existing) = known.into_iter().next() {
                         results.push(json!({"kind": "contact", "action": "exists",
-                            "reason": "a contact with this email address exists; use update_contact to add details",
+                            "reason": "this contact exists; use update_contact to add details",
                             "contact": card_view(&existing, &names, false)}));
                         continue;
                     }
@@ -371,7 +384,12 @@ impl MailServer {
                     if card.get("@type").is_none() {
                         card["@type"] = "Card".into();
                     }
-                    d.approve_place(book.place(), &card).await?;
+                    let asked = d.approve_place(book.place(), &card).await;
+                    let report = json!({"kind": "contact", "action": "not_created", "contact": card_view(&card, &names, false)});
+                    if let Some(refused) = unless_refused(asked, report)? {
+                        results.push(refused);
+                        continue;
+                    }
                     let id = con.create(card).await?;
                     results.push(json!({"kind": "contact", "action": "created", "contact": card_view(&con.card(&id).await?, &names, false)}));
                 }
@@ -412,6 +430,28 @@ async fn copy_blobs(
         .collect()
 }
 
+/// What to report when the user did not approve one part of an email, so that the rest is still
+/// handled and what was already done is reported. A question still open passes through.
+fn unless_refused(asked: Result<(), Stop>, mut report: Value) -> Result<Option<Value>, Stop> {
+    match asked {
+        Ok(()) => Ok(None),
+        Err(Stop::Error(e)) => {
+            report["reason"] = format!("{e:#}").into();
+            Ok(Some(report))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Gives something in a file an identifier if it has none, the same each time the file is read.
+/// An import runs again from the start after each answer of the user, and must find what it added.
+fn ensure_uid(item: &mut Value, blob: &str, index: usize) {
+    if item["uid"].as_str().is_none_or(str::is_empty) {
+        let sum = Sha256::digest(format!("{blob}\u{0}{index}").as_bytes());
+        item["uid"] = format!("import-{}", hex::encode(&sum[..16])).into();
+    }
+}
+
 /// Asks the user before an email changes an event that is already in the calendar. Anyone who knows
 /// or guesses its UID can write such an attachment, and neither the sender's address nor the
 /// organizer named in the file proves where it came from. Returns what to report when the change
@@ -421,26 +461,26 @@ async fn approve_change(
     old: &Value,
     patch: &Map<String, Value>,
     names: &HashMap<String, String>,
+    shared: &BTreeSet<String>,
 ) -> Result<Option<Value>, Stop> {
     if !super::policy::LOCKED {
         return Ok(None);
     }
     let view = event_view(old, names, false);
     let msg = format!(
-        "An email wants to change the event {} ({}) in the calendar. Allow it?\n{}",
+        "An email wants to change the event {} ({}) in the calendar.{} Allow it?\n{}",
         named(view["title"].as_str().unwrap_or_default()),
         view["start"].as_str().unwrap_or_default(),
+        readers(shared, old, "calendarIds"),
         describe(old, patch)
     );
-    match d
+    let asked = d
         .approve("confirm_import_change", &msg, "Changing an event")
-        .await
-    {
-        Ok(()) => Ok(None),
-        Err(Stop::Error(e)) => Ok(Some(json!({"kind": "event", "action": "not_changed",
-            "reason": format!("{e:#}"), "wanted_change": patch, "event": view}))),
-        Err(other) => Err(other),
-    }
+        .await;
+    unless_refused(
+        asked,
+        json!({"kind": "event", "action": "not_changed", "wanted_change": patch, "event": view}),
+    )
 }
 
 async fn import_event(
@@ -450,6 +490,7 @@ async fn import_event(
     parsed: Value,
     reminders: Option<&[u32]>,
     names: &HashMap<String, String>,
+    shared: &BTreeSet<String>,
 ) -> Result<Value, Stop> {
     let (mut ev, method) = private_event(parsed);
     if let Some(m) = reminders {
@@ -460,7 +501,9 @@ async fn import_event(
     let uid = ev["uid"].as_str().map(str::to_owned);
     let existing = match &uid {
         Some(u) => {
-            let (ids, _) = cal.query(json!({"uid": u}), 5).await?;
+            let (ids, _) = cal
+                .query_in(&calendar.account, json!({"uid": u}), 5)
+                .await?;
             cal.events(&ids)
                 .await?
                 .into_iter()
@@ -484,7 +527,11 @@ async fn import_event(
         if ev.get("@type").is_none() {
             ev["@type"] = "Event".into();
         }
-        d.approve_place(calendar.place(), &ev).await?;
+        let asked = d.approve_place(calendar.place(), &ev).await;
+        let report = json!({"kind": "event", "action": "not_created", "title": ev["title"]});
+        if let Some(refused) = unless_refused(asked, report)? {
+            return Ok(refused);
+        }
         let id = cal.create(ev).await?;
         return Ok(
             json!({"kind": "event", "action": "created", "event": event_view(&cal.event(&id).await?, names, false)}),
@@ -512,7 +559,7 @@ async fn import_event(
         if new_seq > old_seq {
             patch.insert("sequence".into(), new_seq.into());
         }
-        if let Some(waiting) = approve_change(d, &old, &patch, names).await? {
+        if let Some(waiting) = approve_change(d, &old, &patch, names, shared).await? {
             return Ok(waiting);
         }
         cal.update(&id, patch).await?;
@@ -526,12 +573,12 @@ async fn import_event(
         patch.remove("alerts");
         patch.remove("useDefaultAlerts");
     }
-    if patch.is_empty() {
+    if patch.is_empty() || (super::policy::LOCKED && describe(&old, &patch).is_empty()) {
         return Ok(
             json!({"kind": "event", "action": "unchanged", "event": event_view(&old, names, false)}),
         );
     }
-    if let Some(waiting) = approve_change(d, &old, &patch, names).await? {
+    if let Some(waiting) = approve_change(d, &old, &patch, names, shared).await? {
         return Ok(waiting);
     }
     let changed: Vec<String> = patch.keys().cloned().collect();

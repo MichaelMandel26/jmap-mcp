@@ -4,7 +4,10 @@
 //! people: then the server sends invitations, and later changes or a deletion are sent to them,
 //! each time after the user's confirmation and only when sending is enabled.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
@@ -14,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Account, MailServer, Stop,
-    approve::{Place, describe, named},
+    approve::{Place, describe, named, readers},
     dialog::Dialog,
     json, read_only, tool,
 };
@@ -394,6 +397,16 @@ impl CalContext {
         Ok(out)
     }
 
+    /// The shown ids of the calendars that people other than the user can read.
+    pub async fn read_by_others(&self) -> anyhow::Result<BTreeSet<String>> {
+        let list = self.calendars().await?;
+        Ok(list
+            .into_iter()
+            .filter(|c| c.place().others)
+            .map(|c| c.id)
+            .collect())
+    }
+
     /// Finds a calendar by id or name; without one, the default (or only writable) calendar.
     pub async fn calendar(&self, name: Option<&str>) -> Result<CalendarInfo, Stop> {
         let cals = self.calendars().await?;
@@ -607,8 +620,18 @@ fn end_zone(ev: &Value) -> Option<String> {
     })
 }
 
+/// How an event repeats. Stalwart names the rule of an imported event `recurrenceRule`, a single
+/// one as in newer drafts of JSCalendar, and keeps `recurrenceRules` as RFC 8984 has it.
+fn recurrence_rules(ev: &Value) -> &[Value] {
+    match (&ev["recurrenceRules"], &ev["recurrenceRule"]) {
+        (Value::Array(l), _) if !l.is_empty() => l,
+        (_, r @ Value::Object(_)) => std::slice::from_ref(r),
+        _ => &[],
+    }
+}
+
 fn recurrence_text(ev: &Value) -> Option<String> {
-    let rules = ev["recurrenceRules"].as_array()?;
+    let rules = recurrence_rules(ev);
     let parts: Vec<String> = rules
         .iter()
         .map(|r| {
@@ -1409,6 +1432,9 @@ impl MailServer {
         }
         if let Some(r) = &input.recurrence {
             patch.insert("recurrenceRules".into(), recurrence(r)?);
+            if !ev["recurrenceRule"].is_null() {
+                patch.insert("recurrenceRule".into(), Value::Null);
+            }
         }
         if let Some(s) = &input.show_as {
             patch.insert("freeBusyStatus".into(), show_as(s)?.into());
@@ -1416,6 +1442,11 @@ impl MailServer {
         let mut new_calendar = None;
         if let Some(name) = input.calendar.as_deref().filter(|n| !n.trim().is_empty()) {
             let cal = c.calendar(Some(name)).await?;
+            if c.split(&cal.id)?.0 != c.split(&input.id)?.0 {
+                return Err(Stop::msg(
+                    "an event cannot be moved to a calendar of another owner",
+                ));
+            }
             patch.insert("calendarIds".into(), json!({cal.id.clone(): true}));
             new_calendar = Some(cal);
         }
@@ -1499,8 +1530,14 @@ impl MailServer {
             );
             let mut shown = patch.clone();
             shown.remove("calendarIds");
+            let changes = describe(&ev, &shown);
+            if changes.is_empty() && new_calendar.is_none() {
+                return Err(Stop::msg(
+                    "the event is already like that: nothing to change",
+                ));
+            }
             let mut msg = format!(
-                "Change the event {} ({})?{}\n{}",
+                "Change the event {} ({})?{}{}\n{changes}",
                 named(ev["title"].as_str().unwrap_or_default()),
                 jscal::display_local(&old_start.local_string(), old_start.all_day),
                 if private {
@@ -1508,7 +1545,7 @@ impl MailServer {
                 } else {
                     " It has other participants. They are not told."
                 },
-                describe(&ev, &shown)
+                readers(&c.read_by_others().await?, &ev, "calendarIds"),
             );
             if let Some(cal) = &new_calendar {
                 msg.push_str(&format!("\n- move it to the calendar {}", named(&cal.name)));
@@ -1591,7 +1628,7 @@ impl MailServer {
                 told.join(", ")
             ));
         }
-        d.confirm_or_arg(
+        d.approve_or_arg(
             "confirm_delete_event",
             &msg,
             input.confirm,

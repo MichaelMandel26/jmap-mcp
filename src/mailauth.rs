@@ -1055,8 +1055,9 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_with_tokens_that_expire_before_the_other_instance_looks() {
-        // As seen here they last a second, less than STORE_GRACE and the answer take.
-        let url = rotating_server(31).await;
+        // As seen here they have expired on arrival. With a second left, it depended on when in the
+        // second the test ran.
+        let url = rotating_server(30).await;
         let store = Arc::new(Memory(std::sync::Mutex::new(expired(Some("r0")))));
         let (a, b) = (source(&url, &store), source(&url, &store));
         let (x, y) = tokio::join!(a.current(), b.current());

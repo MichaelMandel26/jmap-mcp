@@ -71,20 +71,41 @@ fn leaves(path: &str, v: &Value, out: &mut BTreeMap<String, String>) {
     out.insert(path.to_string(), text);
 }
 
-/// "emails" for "emails/e1/address", where the key in the middle says nothing. Other paths stay.
+/// Properties holding a list whose keys say nothing.
+const KEYED: &[&str] = &[
+    "addresses",
+    "alerts",
+    "anniversaries",
+    "emails",
+    "links",
+    "locations",
+    "nicknames",
+    "notes",
+    "onlineServices",
+    "organizations",
+    "phones",
+    "titles",
+    "virtualLocations",
+];
+
+/// "emails" for "emails/e1/address", "links rel" for "links/1/rel".
 fn label(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    match parts[..] {
-        [
-            list,
+    let mut parts: Vec<&str> = path.split('/').collect();
+    if parts.len() > 1 && KEYED.contains(&parts[0]) {
+        parts.remove(1);
+        if let [
             _,
             "address" | "number" | "name" | "note" | "full" | "href" | "uri",
-        ] => list.into(),
-        _ => quoted(path).trim_matches('"').to_string(),
+        ] = parts[..]
+        {
+            parts.pop();
+        }
     }
+    quoted(&parts.join(" ")).trim_matches('"').to_string()
 }
 
-/// What `patch` changes in `old`, one line for each value. Nothing is left out or cut.
+/// What `patch` changes in `old`, one line for each value. New values are shown whole, the old
+/// ones only as far as it takes to recognize them. Empty when nothing would change.
 pub fn describe(old: &Value, patch: &Map<String, Value>) -> String {
     let mut lines = Vec::new();
     for (key, new) in patch {
@@ -124,16 +145,39 @@ pub struct Place<'a> {
     pub others: bool,
 }
 
+/// What to add to a question about something that is already in one of `places`, given by id.
+pub fn readers(places: &BTreeSet<String>, item: &Value, property: &str) -> &'static str {
+    let read = item[property]
+        .as_object()
+        .is_some_and(|m| m.keys().any(|k| places.contains(k)));
+    if read {
+        " Other people can read it."
+    } else {
+        ""
+    }
+}
+
 impl Dialog<'_> {
     /// Asks the user to approve a change. There is no argument with which the assistant could
     /// answer. `what` names the change in the refusal when nobody can be asked.
     pub async fn approve(&mut self, key: &str, message: &str, what: &str) -> Result<(), Stop> {
+        self.approve_or_arg(key, message, false, what).await
+    }
+
+    /// The same for the tools whose `confirm` argument upstream's tests use.
+    pub async fn approve_or_arg(
+        &mut self,
+        key: &str,
+        message: &str,
+        confirmed: bool,
+        what: &str,
+    ) -> Result<(), Stop> {
         if message.chars().count() > MAX_QUESTION {
             return Err(Stop::msg(format!(
                 "{what} needs the user's approval, but this change is too long to show them: nothing was done"
             )));
         }
-        self.confirm_or_arg(key, message, false, what).await
+        self.confirm_or_arg(key, message, confirmed, what).await
     }
 
     /// Asks before something new goes where other people read it: a mail could have the
@@ -142,7 +186,11 @@ impl Dialog<'_> {
         if !super::policy::LOCKED || !place.others {
             return Ok(());
         }
-        let content = new.as_object().cloned().unwrap_or_default();
+        let mut content = new.as_object().cloned().unwrap_or_default();
+        // The question names the place, and the others are always the same.
+        for k in ["@type", "version", "calendarIds", "addressBookIds"] {
+            content.remove(k);
+        }
         self.approve(
             "confirm_shared",
             &format!(
@@ -201,6 +249,13 @@ mod tests {
     #[test]
     fn changes_without_text() {
         assert_eq!(change(json!({}), json!({"showWithoutTime": false})), "");
+        assert_eq!(
+            change(
+                json!({}),
+                json!({"links": {"4967d5b5": {"rel": "icon", "href": "https://a.example"}}})
+            ),
+            "- links: add \"https://a.example\"\n- links rel: add \"icon\""
+        );
         assert_eq!(
             change(
                 json!({"timeZone": "Europe/Berlin"}),
