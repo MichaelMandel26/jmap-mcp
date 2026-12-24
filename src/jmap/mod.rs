@@ -181,6 +181,26 @@ impl Client {
         self.session().await
     }
 
+    /// What Stalwart lets these credentials do, by its own names for it. Asked anew each time.
+    pub async fn permissions(&self) -> anyhow::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Account {
+            permissions: Vec<String>,
+        }
+        let url = resolve_ref(&self.session_url, "/api/account");
+        let resp = self
+            .send(self.http.get(url))
+            .await
+            .context("permissions of the app password")?;
+        if resp.status() != StatusCode::OK {
+            return Err(http_error(resp).await.into());
+        }
+        let a: Account = read_json(resp, 1 << 20)
+            .await
+            .context("permissions of the app password")?;
+        Ok(a.permissions)
+    }
+
     /// Drops the cached session so the next call refetches it.
     pub fn invalidate(&self) {
         *self.session.lock().unwrap() = None;
@@ -489,7 +509,7 @@ impl Response {
     }
 }
 
-async fn read_json<T: DeserializeOwned>(
+pub(crate) async fn read_json<T: DeserializeOwned>(
     resp: reqwest::Response,
     limit: usize,
 ) -> anyhow::Result<T> {

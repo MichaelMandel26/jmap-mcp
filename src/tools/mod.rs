@@ -5,6 +5,7 @@
 //! tools follow the capabilities the user's accounts announce.
 
 mod accounts;
+mod approve;
 mod calendar;
 mod changes;
 mod contacts;
@@ -13,6 +14,7 @@ mod drive;
 mod extra;
 mod filters;
 mod import;
+pub mod policy;
 mod push;
 mod read;
 mod sharing;
@@ -290,7 +292,7 @@ impl MailServer {
         if caps.contains(jmap::CAP_CALENDARS) || caps.contains(jmap::CAP_CONTACTS) {
             tools.push(import::import_tool());
         }
-        tools
+        policy::restrict(tools)
     }
 
     async fn dispatch(
@@ -299,6 +301,7 @@ impl MailServer {
         args: Value,
         d: &mut Dialog<'_>,
     ) -> Result<CallToolResult, Stop> {
+        policy::check(name, &args)?;
         match name {
             "list_accounts" => self.list_accounts(d, parse(args)?).await,
             "list_identities" => self.list_identities(d, parse(args)?).await,
@@ -433,7 +436,14 @@ impl ServerHandler for MailServer {
         );
         info.server_info =
             Implementation::new("jmap-rmcp", env!("CARGO_PKG_VERSION")).with_title("JMAP mail");
-        info.instructions = Some(INSTRUCTIONS.into());
+        info.instructions = Some(
+            if policy::LOCKED {
+                policy::INSTRUCTIONS
+            } else {
+                INSTRUCTIONS
+            }
+            .into(),
+        );
         info
     }
 
@@ -458,7 +468,8 @@ impl ServerHandler for MailServer {
         let mut d = match Dialog::new(
             &ctx,
             &self.inner.codec,
-            format!("{}\u{0}{name}", user.caller()),
+            // With the arguments, so that a yes to one call never counts for another.
+            format!("{}\u{0}{name}\u{0}{args}", user.caller()),
             user,
             request.request_state.as_deref(),
             request.input_responses.as_ref(),

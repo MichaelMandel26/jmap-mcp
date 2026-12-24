@@ -1,6 +1,9 @@
 //! Address books and contacts (JMAP Contacts RFC 9610, JSContact RFC 9553).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
@@ -9,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Account, MailServer, Stop,
+    approve::{Place, describe, named, readers},
     calendar::{CalContext, set_error_text},
     dialog::Dialog,
     json, read_only, tool,
@@ -233,6 +237,16 @@ pub struct BookInfo {
     pub name: String,
     pub is_default: bool,
     pub may_write: bool,
+}
+
+impl BookInfo {
+    pub fn place(&self) -> Place<'_> {
+        Place {
+            kind: "address book",
+            name: &self.name,
+            others: self.owner.is_some() || !self.share_with.is_empty(),
+        }
+    }
 }
 
 impl ContactsContext {
@@ -498,14 +512,19 @@ impl ContactsContext {
         )))
     }
 
-    /// Contacts having one of these email addresses (case-insensitive). The server's email
-    /// filter goes through the full-text index, which servers such as Stalwart update a few
-    /// seconds after a write, so contacts not found that way are looked for by listing them.
-    pub async fn with_emails(&self, emails: &[String]) -> anyhow::Result<Vec<Value>> {
-        self.with_emails_in(&self.id.clone(), emails).await
+    /// The shown ids of the address books that people other than the user can read.
+    pub async fn read_by_others(&self) -> anyhow::Result<BTreeSet<String>> {
+        let list = self.books().await?;
+        Ok(list
+            .into_iter()
+            .filter(|b| b.place().others)
+            .map(|b| b.id)
+            .collect())
     }
 
-    /// Like with_emails, in one account.
+    /// Contacts of one account having one of these email addresses (case-insensitive). The server's email
+    /// filter goes through the full-text index, which servers such as Stalwart update a few
+    /// seconds after a write, so contacts not found that way are looked for by listing them.
     pub async fn with_emails_in(
         &self,
         account: &str,
@@ -1141,6 +1160,7 @@ impl MailServer {
         {
             card["notes"] = single("n", json!({"@type": "Note", "note": n}));
         }
+        d.approve_place(book.place(), &card).await?;
         let id = c.create(card).await?;
         let created = c.card(&id).await?;
         let names: HashMap<String, String> = [(book.id.clone(), book.name.clone())].into();
@@ -1321,6 +1341,25 @@ impl MailServer {
             return Err(Stop::msg("nothing to change: give at least one field"));
         }
         if !patch.is_empty() {
+            if super::policy::LOCKED {
+                let changes = describe(&card, &patch);
+                if changes.is_empty() {
+                    return Err(Stop::msg(
+                        "the contact is already like that: nothing to change",
+                    ));
+                }
+                let shared = c.read_by_others().await?;
+                d.approve(
+                    "confirm_update_contact",
+                    &format!(
+                        "Change the contact {}?{}\n{changes}",
+                        named(&card_name(&card)),
+                        readers(&shared, &card, "addressBookIds"),
+                    ),
+                    "Changing a contact",
+                )
+                .await?;
+            }
             c.update(&input.id, patch).await?;
         }
         let updated = c.card(&input.id).await?;
@@ -1350,6 +1389,7 @@ impl MailServer {
         if cards.is_empty() {
             return Err(Stop::msg("none of these contacts exist"));
         }
+        let shared = c.read_by_others().await?;
         let lines: Vec<String> = cards
             .iter()
             .map(|k| {
@@ -1357,16 +1397,16 @@ impl MailServer {
                     .iter()
                     .filter_map(|e| e["address"].as_str().map(str::to_owned))
                     .collect();
-                format!("- {} {}", card_name(k), emails.join(", "))
+                format!(
+                    "- {} {}.{}",
+                    named(&card_name(k)),
+                    named(&emails.join(", ")),
+                    readers(&shared, k, "addressBookIds")
+                )
             })
             .collect();
-        let msg = format!(
-            "Delete {} contact(s) from the address book of {}?\n{}",
-            cards.len(),
-            c.acct.email,
-            lines.join("\n")
-        );
-        d.confirm_or_arg(
+        let msg = format!("Delete {} contact(s)?\n{}", cards.len(), lines.join("\n"));
+        d.approve_or_arg(
             "confirm_delete_contact",
             &msg,
             input.confirm,
@@ -1441,6 +1481,12 @@ impl MailServer {
             );
         }
         let calendar = cal.calendar(None).await?;
+        // No question here: the contact is already saved, and asking would run the call again.
+        if super::policy::LOCKED && calendar.place().others {
+            return Ok(
+                json!({"created": false, "reason": "other people can read the default calendar: use create_event, which asks the user"}),
+            );
+        }
         let ev = json!({
             "@type": "Event",
             "calendarIds": {calendar.id.clone(): true},
@@ -1449,7 +1495,7 @@ impl MailServer {
             "showWithoutTime": true,
             "duration": "P1D",
             "freeBusyStatus": "free",
-            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "yearly"}],
+            "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "yearly"},
         });
         let mut ev = ev;
         if let Some(y) = date["year"].as_u64() {

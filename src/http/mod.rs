@@ -34,6 +34,7 @@ use crate::{
     backend::{OAuthBackend, verify_attachment},
     mailauth::Env,
     netguard,
+    owner::Owner,
     store::{self, Keys, Store},
     tools::{Backend, MailServer, UserCtx},
 };
@@ -58,6 +59,8 @@ pub struct App {
     pub keys: Keys,
     pub env: Env,
     pub enable_send: bool,
+    /// The one person who may sign in, when there is one.
+    pub owner: Option<Arc<Owner>>,
     limiter: RateLimiter,
     sessions: Arc<LocalSessionManager>,
     agent_sessions: agents::Sessions,
@@ -72,6 +75,7 @@ impl App {
         keys: Keys,
         env: Env,
         enable_send: bool,
+        owner: Option<Arc<Owner>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             public_url: public_url.map(|u| u.trim_end_matches('/').to_string()),
@@ -80,6 +84,7 @@ impl App {
             keys,
             env,
             enable_send,
+            owner,
             limiter: RateLimiter::new(60, Duration::from_secs(60)),
             sessions: Arc::default(),
             agent_sessions: agents::Sessions::default(),
@@ -548,8 +553,13 @@ pub fn router(app: Arc<App>, server: MailServer, stateless: bool, ct: Cancellati
                 cross_origin_protection,
             ))
             .layer(middleware::from_fn(security_headers));
-        let limited = Router::new()
-            .route("/register", axum::routing::post(oauth::register))
+        let mut limited = Router::new();
+        // Claude names itself with a metadata document, so with an owner nobody needs to register,
+        // and strangers cannot fill the database.
+        if app.owner.is_none() {
+            limited = limited.route("/register", axum::routing::post(oauth::register));
+        }
+        let limited = limited
             .route("/token", axum::routing::post(oauth::token))
             .route("/revoke", axum::routing::post(oauth::revoke))
             .merge(forms)
@@ -753,7 +763,15 @@ mod tests {
                 backend: backend.clone(),
             };
             let public = idp::AUDIENCE.trim_end_matches("/mcp").to_string();
-            let app = App::new(Some(public), auth, backend, store.keys.clone(), env, false);
+            let app = App::new(
+                Some(public),
+                auth,
+                backend,
+                store.keys.clone(),
+                env,
+                false,
+                None,
+            );
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/mcp", l.local_addr().unwrap());
             let r = router(app, server, false, CancellationToken::new());

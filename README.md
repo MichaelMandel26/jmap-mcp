@@ -1,4 +1,80 @@
-# jmap-rmcp
+# jmap-mcp
+
+A restricted fork of [jmap-rmcp](https://github.com/EmilLindfors/jmap-rmcp) for one person: Claude reads
+and sorts the owner's mail, writes drafts, and keeps their calendar and contacts, but it cannot send anything.
+The next section is about this fork. Everything after it is upstream's README, and where the two differ,
+the next section holds.
+
+## This fork
+
+**What Claude can do.** Read, search, mark and move mail, move mail to the trash, write drafts, add events and
+contacts, import bookings from mail, and check for news on a schedule (`whats_new`).
+
+**What asks the owner first.** Changing or deleting a contact or an event, whether the assistant or an email wants
+it, and adding anything to a calendar or address book that other people can read. The question shows the whole
+change. When nobody can be asked, as in a scheduled run, these fail. Upstream lets the assistant confirm for the
+user then; this fork does not.
+
+**What is left out.** Sending, invitations and replies to them, the automatic reply, Sieve filters, sharing,
+permanent deletion of mail, new folders (in Stalwart, whoever may create one may also share it), file storage and
+the S3 archive. The tools are a fixed list in
+[`src/tools/policy.rs`](src/tools/policy.rs): no setting widens it, and a tool that upstream adds stays out until
+it is listed there.
+
+**Who gets in.** One owner, through Claude. The owner signs in at their own mail server, which is asked only who
+they are. Applications other than Claude's, and other people, are turned away.
+
+**The mail server has the last word.** The mailbox is read with an app password that Stalwart itself keeps from
+sending. When it starts and on each call, this server asks Stalwart what the app password may do, and refuses to
+work if that is anything beyond the list below. This needs Stalwart; other mail servers cannot be asked.
+
+**What to know in Stalwart.** It empties the trash by itself, by default after 30 days, so mail that Claude moved
+there is gone then unless somebody looks before. It also sends the reminders of events by email when a calendar
+file asks for that. This server leaves such reminders out, but another program that adds the file does not: leave
+`allowExternalRcpts` of its `CalendarAlarm` settings off, as it is by default. Mail moved to a folder that the owner
+shared is seen by those it is shared with.
+
+### The app password
+
+Create an app password for the owner's account in Stalwart, and have its permissions *replaced* by those in
+[`deploy/app-password-permissions.txt`](deploy/app-password-permissions.txt). It is a list of what is allowed, so
+what a later Stalwart version adds stays forbidden. Do not take the permissions away from the account itself:
+then its owner could not send either.
+
+The list also leaves out creating app passwords and API keys; with those, the access could give itself more rights.
+
+Over JMAP, signed in as the owner, the request is this one, with every permission of the list set to `true`:
+
+```json
+["x:AppPassword/set", {"accountId": "…", "create": {"p": {"description": "Claude",
+  "permissions": {"@type": "Replace", "permissions": {"authenticate": true, "jmapEmailGet": true}}}}}, "0"]
+```
+
+### Settings
+
+| Variable | Description |
+|---|---|
+| `JMAP_MCP_PUBLIC_URL` | Address of this server, such as `https://mcp.example.com` |
+| `JMAP_MCP_OWNER` | Email address of the owner |
+| `JMAP_MCP_OWNER_SERVER` | Address of their mail server, such as `https://mail.example.com`. Given here rather than looked up in DNS, because it says who the owner is and gets the app password |
+| `JMAP_MCP_OWNER_APP_PASSWORD_FILE` | File with the app password |
+| `JMAP_MCP_ALLOW_CLAUDE_CODE` | `true` also lets Claude Code sign in. Off by default: its redirect goes to a port of the computer it runs on. Turning it off again ends its access |
+
+`JMAP_MCP_ENABLE_SEND` and the settings of agents stop the server with an error. The static mode and `stdio` still
+work, with the same tools and the same check of the app password.
+
+To end Claude's access at once, delete the app password in Stalwart.
+
+### Tests
+
+`cargo test` runs the unit tests. [`scripts/e2e/owner_test.py`](scripts/e2e/owner_test.py) runs the server as above
+against a real Stalwart with made-up mail, and checks each of the promises here. `scripts/e2e/run.sh` holds
+upstream's own tests, built with the `upstream-tests` feature, which brings the left out tools back and does not
+compile in a release build.
+
+---
+
+# Upstream: jmap-rmcp
 
 An MCP server that gives AI assistants (Claude, and any other MCP client) access to a JMAP
 mailbox, calendars and contacts. It is built for [Stalwart](https://stalw.art) and works with any

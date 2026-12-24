@@ -32,7 +32,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Serve MCP over Streamable HTTP (OAuth bridge, or static credentials when --jmap-server is set)
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Serve MCP on standard input and output (needs static credentials)
     Stdio(StaticArgs),
     /// Print the token protecting the /admin page
@@ -149,9 +149,67 @@ pub struct ServeArgs {
     #[arg(long, env = "JMAP_MCP_STATELESS")]
     pub stateless: bool,
     #[command(flatten)]
+    pub owner: OwnerArgs,
+    #[command(flatten)]
     pub agents: AgentArgs,
     #[command(flatten)]
     pub static_creds: StaticArgs,
+}
+
+/// The one person the OAuth bridge serves, and the credentials it reads their mailbox with.
+#[derive(Debug, Args, Clone, Default)]
+pub struct OwnerArgs {
+    /// Email address of the only person who may sign in. They prove who they are at their mail
+    /// server, which is asked for nothing but that
+    #[arg(long, env = "JMAP_MCP_OWNER")]
+    pub owner: Option<String>,
+    /// Address of the owner's mail server, such as https://mail.example.com. The owner signs in
+    /// there, and it gets the app password
+    #[arg(long, env = "JMAP_MCP_OWNER_SERVER")]
+    pub owner_server: Option<String>,
+    /// File holding an app password of the owner's mailbox with no other permissions than those in
+    /// deploy/app-password-permissions.txt. The server refuses to work with one that can do more
+    #[arg(long, env = "JMAP_MCP_OWNER_APP_PASSWORD_FILE")]
+    pub owner_app_password_file: Option<PathBuf>,
+    /// Let Claude Code sign in too. Its redirect goes to a port of the computer it runs on, where
+    /// any local program could listen
+    #[arg(long, env = "JMAP_MCP_ALLOW_CLAUDE_CODE")]
+    pub allow_claude_code: bool,
+}
+
+impl OwnerArgs {
+    /// The owner, or None when neither setting is given.
+    pub fn config(&self) -> anyhow::Result<Option<crate::owner::Owner>> {
+        let email = self.owner.as_deref().unwrap_or_default().trim();
+        let server = self.owner_server.as_deref().unwrap_or_default().trim();
+        let (file, server) = match (
+            email.is_empty(),
+            &self.owner_app_password_file,
+            server.is_empty(),
+        ) {
+            (true, None, true) => return Ok(None),
+            (false, Some(f), false) => (f, server),
+            _ => bail!(
+                "the owner needs all of JMAP_MCP_OWNER, JMAP_MCP_OWNER_SERVER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"
+            ),
+        };
+        let server = url::Url::parse(server)
+            .ok()
+            .filter(|u| u.scheme() == "https" && u.has_host() && u.username().is_empty())
+            .context("JMAP_MCP_OWNER_SERVER must be an address such as https://mail.example.com")?;
+        crate::jmap::discover::domain(email).context("JMAP_MCP_OWNER")?;
+        let password = std::fs::read_to_string(file)
+            .with_context(|| format!("reading the app password from {}", file.display()))?
+            .trim()
+            .to_string();
+        ensure!(!password.is_empty(), "{} is empty", file.display());
+        Ok(Some(crate::owner::Owner::new(
+            email,
+            server,
+            password,
+            self.allow_claude_code,
+        )))
+    }
 }
 
 /// Agents that sign in to the OAuth bridge as themselves. All four settings, or none.

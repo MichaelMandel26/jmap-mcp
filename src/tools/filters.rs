@@ -302,7 +302,10 @@ impl MailServer {
         moved: Vec<(String, Source)>,
         mailbox: &str,
     ) {
-        if moved.is_empty() || !m.c().has_capability(jmap::CAP_SIEVE).await {
+        if moved.is_empty()
+            || !super::policy::allowed("suggest_filters")
+            || !m.c().has_capability(jmap::CAP_SIEVE).await
+        {
             return;
         }
         let now = Utc::now().timestamp();

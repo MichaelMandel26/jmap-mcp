@@ -4,7 +4,10 @@
 //! people: then the server sends invitations, and later changes or a deletion are sent to them,
 //! each time after the user's confirmation and only when sending is enabled.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
@@ -12,7 +15,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Account, MailServer, Stop, dialog::Dialog, json, read_only, tool};
+use super::{
+    Account, MailServer, Stop,
+    approve::{Place, describe, named, quoted, readers},
+    dialog::Dialog,
+    json, read_only, tool,
+};
 use crate::{
     jmap::{self, Client, Request, set_errors, types::GetResponse},
     jscal::{self, Dur, Start},
@@ -246,6 +254,16 @@ pub struct CalendarInfo {
     pub description: Option<String>,
 }
 
+impl CalendarInfo {
+    pub fn place(&self) -> Place<'_> {
+        Place {
+            kind: "calendar",
+            name: &self.name,
+            others: self.owner.is_some() || !self.share_with.is_empty(),
+        }
+    }
+}
+
 impl CalContext {
     /// Only the user's own calendars.
     pub fn primary(acct: Account, id: String) -> Self {
@@ -377,6 +395,16 @@ impl CalContext {
             }));
         }
         Ok(out)
+    }
+
+    /// The shown ids of the calendars that people other than the user can read.
+    pub async fn read_by_others(&self) -> anyhow::Result<BTreeSet<String>> {
+        let list = self.calendars().await?;
+        Ok(list
+            .into_iter()
+            .filter(|c| c.place().others)
+            .map(|c| c.id)
+            .collect())
     }
 
     /// Finds a calendar by id or name; without one, the default (or only writable) calendar.
@@ -592,8 +620,19 @@ fn end_zone(ev: &Value) -> Option<String> {
     })
 }
 
+/// How an event repeats. Newer drafts of JSCalendar have a single `recurrenceRule`, the only form
+/// that Stalwart repeats an event by. It keeps the list of RFC 8984, `recurrenceRules`, without
+/// using it, so nothing here writes that.
+fn recurrence_rules(ev: &Value) -> &[Value] {
+    match (&ev["recurrenceRule"], &ev["recurrenceRules"]) {
+        (r @ Value::Object(_), _) => std::slice::from_ref(r),
+        (_, Value::Array(l)) => l,
+        _ => &[],
+    }
+}
+
 fn recurrence_text(ev: &Value) -> Option<String> {
-    let rules = ev["recurrenceRules"].as_array()?;
+    let rules = recurrence_rules(ev);
     let parts: Vec<String> = rules
         .iter()
         .map(|r| {
@@ -611,6 +650,19 @@ fn recurrence_text(ev: &Value) -> Option<String> {
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// For a question about an event: that it covers all of a series, not only the date shown.
+pub(super) fn all_occurrences(ev: &Value) -> String {
+    recurrence_text(ev)
+        .or_else(|| {
+            let dates = ev["recurrenceOverrides"].as_object();
+            dates
+                .is_some_and(|d| !d.is_empty())
+                .then(|| "on several dates".into())
+        })
+        .map(|r| format!(", all occurrences: {}", quoted(&r)))
+        .unwrap_or_default()
 }
 
 fn reminders(ev: &Value) -> Vec<i64> {
@@ -809,7 +861,7 @@ fn recurrence(r: &str) -> Result<Value, Stop> {
     match r.trim().to_ascii_lowercase().as_str() {
         "" | "none" => Ok(Value::Null),
         f @ ("daily" | "weekly" | "monthly" | "yearly") => {
-            Ok(json!([{"@type": "RecurrenceRule", "frequency": f}]))
+            Ok(json!({"@type": "RecurrenceRule", "frequency": f}))
         }
         other => Err(Stop::msg(format!(
             "unknown recurrence {other:?}: use daily, weekly, monthly, yearly or none"
@@ -1212,9 +1264,9 @@ impl MailServer {
             ev["useDefaultAlerts"] = false.into();
         }
         if let Some(r) = input.recurrence.as_deref() {
-            let rules = recurrence(r)?;
-            if !rules.is_null() {
-                ev["recurrenceRules"] = rules;
+            let rule = recurrence(r)?;
+            if !rule.is_null() {
+                ev["recurrenceRule"] = rule;
             }
         }
         if let Some(s) = input.show_as.as_deref() {
@@ -1239,6 +1291,7 @@ impl MailServer {
                 ev["organizerCalendarAddress"] = me.address().into();
             }
         }
+        d.approve_place(cal.place(), &ev).await?;
         let id = c.create_with(ev, !invited.is_empty()).await?;
         let created = c.event(&id).await?;
         let names: HashMap<String, String> = [(cal.id.clone(), cal.name.clone())].into();
@@ -1392,14 +1445,27 @@ impl MailServer {
             patch.insert("useDefaultAlerts".into(), false.into());
         }
         if let Some(r) = &input.recurrence {
-            patch.insert("recurrenceRules".into(), recurrence(r)?);
+            patch.insert("recurrenceRule".into(), recurrence(r)?);
+            if !ev["recurrenceRules"].is_null() {
+                patch.insert("recurrenceRules".into(), Value::Null);
+            }
         }
         if let Some(s) = &input.show_as {
             patch.insert("freeBusyStatus".into(), show_as(s)?.into());
         }
+        let mut new_calendar = None;
         if let Some(name) = input.calendar.as_deref().filter(|n| !n.trim().is_empty()) {
             let cal = c.calendar(Some(name)).await?;
-            patch.insert("calendarIds".into(), json!({cal.id: true}));
+            if c.split(&cal.id)?.0 != c.split(&input.id)?.0 {
+                return Err(Stop::msg(
+                    "an event cannot be moved to a calendar of another owner",
+                ));
+            }
+            let to = json!({cal.id.clone(): true});
+            if ev["calendarIds"] != to {
+                patch.insert("calendarIds".into(), to);
+                new_calendar = Some(cal);
+            }
         }
         let me = c.me().await?;
         let mut invited = Vec::new();
@@ -1473,6 +1539,41 @@ impl MailServer {
                 );
             }
         }
+        // Whichever way an event came in, a mail can ask for it to be changed.
+        if super::policy::LOCKED {
+            let private = matches!(
+                super::sharing::role(&ev, &me),
+                super::sharing::Role::Private
+            );
+            let mut shown = patch.clone();
+            shown.remove("calendarIds");
+            let changes = describe(&ev, &shown);
+            if changes.is_empty() && new_calendar.is_none() {
+                return Err(Stop::msg(
+                    "the event is already like that: nothing to change",
+                ));
+            }
+            let mut msg = format!(
+                "Change the event {} ({}{})?{}{}\n{changes}",
+                named(ev["title"].as_str().unwrap_or_default()),
+                jscal::display_local(&old_start.local_string(), old_start.all_day),
+                all_occurrences(&ev),
+                if private {
+                    ""
+                } else {
+                    " It has other participants. They are not told."
+                },
+                readers(&c.read_by_others().await?, &ev, "calendarIds"),
+            );
+            if let Some(cal) = &new_calendar {
+                msg.push_str(&format!("\n- move it to the calendar {}", named(&cal.name)));
+                if cal.place().others {
+                    msg.push_str(", which other people can read");
+                }
+            }
+            d.approve("confirm_update_event", &msg, "Changing an event")
+                .await?;
+        }
         c.update_with(&input.id, patch, !notified.is_empty())
             .await?;
         let names: HashMap<String, String> = c
@@ -1510,14 +1611,24 @@ impl MailServer {
             .into_iter()
             .map(|c| (c.id, c.name))
             .collect();
+        let shared = c.read_by_others().await?;
         let lines: Vec<String> = events
             .iter()
             .map(|e| {
                 let v = event_view(e, &names, false);
+                let of: Vec<String> = v["calendars"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(named))
+                    .collect();
                 format!(
-                    "- \"{}\" {}",
-                    v["title"].as_str().unwrap_or_default(),
-                    v["start"].as_str().unwrap_or_default()
+                    "- {} {}{}, calendar {}.{}",
+                    named(v["title"].as_str().unwrap_or_default()),
+                    v["start"].as_str().unwrap_or_default(),
+                    all_occurrences(e),
+                    of.join(", "),
+                    readers(&shared, e, "calendarIds")
                 )
             })
             .collect();
@@ -1533,19 +1644,14 @@ impl MailServer {
             }
         }
         let send = !told.is_empty() && self.inner.send_enabled;
-        let mut msg = format!(
-            "Delete {} event(s) from the calendar of {}?\n{}",
-            events.len(),
-            c.acct.email,
-            lines.join("\n")
-        );
+        let mut msg = format!("Delete {} event(s)?\n{}", events.len(), lines.join("\n"));
         if send {
             msg.push_str(&format!(
                 "\n{} will be told that it is cancelled.",
                 told.join(", ")
             ));
         }
-        d.confirm_or_arg(
+        d.approve_or_arg(
             "confirm_delete_event",
             &msg,
             input.confirm,

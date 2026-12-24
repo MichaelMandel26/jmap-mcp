@@ -134,7 +134,12 @@ impl Env {
 
     /// Finds the JMAP session and the authorization server of an email address.
     pub async fn discover(&self, email: &str) -> anyhow::Result<Server> {
-        let session_url = discover::session_url(&self.http, email).await?;
+        self.discover_at(discover::session_url(&self.http, email).await?)
+            .await
+    }
+
+    /// Finds the authorization server of a JMAP session.
+    pub async fn discover_at(&self, session_url: String) -> anyhow::Result<Server> {
         let meta = self.discover_auth_server(&session_url).await?;
         let su = Url::parse(&session_url)?;
         let same = Url::parse(&meta.issuer)
@@ -294,11 +299,9 @@ impl Env {
         if resp.status() != StatusCode::OK {
             bail!("{u}: HTTP {}", resp.status().as_u16());
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > 1 << 20 {
-            bail!("{u}: document too large");
-        }
-        serde_json::from_slice(&bytes).with_context(|| u.to_string())
+        jmap::read_json(resp, 1 << 20)
+            .await
+            .with_context(|| u.to_string())
     }
 
     /// Registers a client dynamically (RFC 7591). A confidential registration falls back to a
@@ -352,7 +355,7 @@ impl Env {
                 }
             };
             let status = resp.status();
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            let v: Value = jmap::read_json(resp, 1 << 20).await.unwrap_or(Value::Null);
             if !status.is_success() {
                 errs.push(format!(
                     "{method}: HTTP {} {}",
@@ -479,9 +482,8 @@ impl Env {
         }
         let resp = req.form(&form).send().await?;
         let status = resp.status();
-        let bytes = resp.bytes().await?;
         if !status.is_success() {
-            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let v: Value = jmap::read_json(resp, 1 << 20).await.unwrap_or(Value::Null);
             return Err(TokenError {
                 status: status.as_u16(),
                 code: v["error"].as_str().unwrap_or_default().to_string(),
@@ -489,7 +491,9 @@ impl Env {
             }
             .into());
         }
-        serde_json::from_slice(&bytes).context("token endpoint: invalid response")
+        jmap::read_json(resp, 1 << 20)
+            .await
+            .context("token endpoint: invalid response")
     }
 }
 
@@ -649,15 +653,23 @@ pub fn check_issuer(m: &Meta, iss: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
-/// Verifies the ID token of a token response (nonce, issuer, audience) and returns its subject.
+/// Who an ID token says signed in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Identity {
+    pub subject: String,
+    /// The email address, when the mail server vouches for it.
+    pub verified_email: Option<String>,
+}
+
+/// Verifies the ID token of a token response (nonce, issuer, audience) and returns who signed in.
 /// An ID token is required when openid was requested. It comes straight from the token endpoint
 /// over TLS, which authenticates it (OpenID Connect Core §3.1.3.7).
-pub fn id_token_subject(
+pub fn id_token_identity(
     m: &Meta,
     client_id: &str,
     tok: &TokenResponse,
     nonce: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Identity>> {
     let Some(raw) = tok.id_token.as_deref().filter(|s| !s.is_empty()) else {
         if scopes(m).iter().any(|s| s == "openid") {
             bail!("the authorization server returned no id_token");
@@ -681,6 +693,10 @@ pub fn id_token_subject(
         aud: Value,
         #[serde(default)]
         nonce: String,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        email_verified: bool,
     }
     let c: Claims = serde_json::from_slice(&payload).context("malformed id_token")?;
     let aud: Vec<&str> = match &c.aud {
@@ -700,7 +716,10 @@ pub fn id_token_subject(
     if c.sub.is_empty() {
         bail!("id_token without subject");
     }
-    Ok(Some(c.sub))
+    Ok(Some(Identity {
+        subject: c.sub,
+        verified_email: c.email.filter(|e| c.email_verified && !e.is_empty()),
+    }))
 }
 
 /// Where the token of a [`TokenSource`] is kept, shared by every instance of the server.
@@ -920,18 +939,29 @@ mod tests {
             json!({"iss": "https://auth.example.com", "sub": "u1", "aud": ["cid"], "nonce": "n"}),
         );
         assert_eq!(
-            id_token_subject(&m, "cid", &ok, "n").unwrap().as_deref(),
+            id_token_identity(&m, "cid", &ok, "n")
+                .unwrap()
+                .map(|i| i.subject)
+                .as_deref(),
             Some("u1")
         );
-        assert!(id_token_subject(&m, "cid", &ok, "other").is_err());
-        assert!(id_token_subject(&m, "other", &ok, "n").is_err());
+        for (verified, want) in [(true, Some("a@example.com")), (false, None)] {
+            let t = tok(
+                json!({"iss": "https://auth.example.com", "sub": "u1", "aud": "cid", "nonce": "n",
+                "email": "a@example.com", "email_verified": verified}),
+            );
+            let id = id_token_identity(&m, "cid", &t, "n").unwrap().unwrap();
+            assert_eq!(id.verified_email.as_deref(), want);
+        }
+        assert!(id_token_identity(&m, "cid", &ok, "other").is_err());
+        assert!(id_token_identity(&m, "other", &ok, "n").is_err());
         let bad_iss = tok(json!({"iss": "https://evil", "sub": "u1", "aud": "cid", "nonce": "n"}));
-        assert!(id_token_subject(&m, "cid", &bad_iss, "n").is_err());
+        assert!(id_token_identity(&m, "cid", &bad_iss, "n").is_err());
         let none = TokenResponse {
             id_token: None,
             ..ok
         };
-        assert!(id_token_subject(&m, "cid", &none, "n").is_err());
+        assert!(id_token_identity(&m, "cid", &none, "n").is_err());
     }
 
     /// A token kept in memory, as the database keeps it.
@@ -1025,8 +1055,9 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_with_tokens_that_expire_before_the_other_instance_looks() {
-        // As seen here they last a second, less than STORE_GRACE and the answer take.
-        let url = rotating_server(31).await;
+        // As seen here they have expired on arrival. With a second left, it depended on when in the
+        // second the test ran.
+        let url = rotating_server(30).await;
         let store = Arc::new(Memory(std::sync::Mutex::new(expired(Some("r0")))));
         let (a, b) = (source(&url, &store), source(&url, &store));
         let (x, y) = tokio::join!(a.current(), b.current());

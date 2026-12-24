@@ -79,6 +79,12 @@ pub async fn session_url(http: &reqwest::Client, address: &str) -> anyhow::Resul
     bail!("no JMAP server found for {domain}: {}", errs.join("; "))
 }
 
+/// Finds the JMAP session URL of a mail server given by its address, such as
+/// `https://mail.example.com`. DNS has no say in which server that is, beyond its certificate.
+pub async fn session_url_at(http: &reqwest::Client, server: &url::Url) -> anyhow::Result<String> {
+    probe(http, server.join("/.well-known/jmap")?.as_str()).await
+}
+
 /// Follows the well-known redirect chain; its unauthenticated end is the session resource.
 async fn probe(http: &reqwest::Client, well_known: &str) -> anyhow::Result<String> {
     let resp = http.get(well_known).send().await?;
