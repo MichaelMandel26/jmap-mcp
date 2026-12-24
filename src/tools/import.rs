@@ -279,6 +279,7 @@ impl MailServer {
                 }
                 for ev in events {
                     let out = import_event(
+                        d,
                         &cal,
                         &calendar.id,
                         ev,
@@ -388,7 +389,39 @@ async fn copy_blobs(
         .collect()
 }
 
+/// Asks the user before an email changes an event that is already in the calendar. Anyone who knows
+/// or guesses its UID can write such an attachment, and neither the sender's address nor the
+/// organizer named in the file proves where it came from. Returns what to report when the change
+/// was not approved, so that the rest of the email is still handled.
+async fn approve_change(
+    d: &mut Dialog<'_>,
+    old: &Value,
+    patch: &Map<String, Value>,
+    names: &HashMap<String, String>,
+) -> Result<Option<Value>, Stop> {
+    if !super::policy::LOCKED {
+        return Ok(None);
+    }
+    let view = event_view(old, names, false);
+    let msg = format!(
+        "An email wants to change \"{}\" ({}) in the calendar. Allow it? The change: {}",
+        view["title"].as_str().unwrap_or_default(),
+        view["start"].as_str().unwrap_or_default(),
+        super::calendar::describe(patch)
+    );
+    match d
+        .confirm_or_arg("confirm_import_change", &msg, false, "Changing an event")
+        .await
+    {
+        Ok(()) => Ok(None),
+        Err(Stop::Error(e)) => Ok(Some(json!({"kind": "event", "action": "not_changed",
+            "reason": format!("{e:#}"), "wanted_change": patch, "event": view}))),
+        Err(other) => Err(other),
+    }
+}
+
 async fn import_event(
+    d: &mut Dialog<'_>,
     cal: &CalContext,
     calendar_id: &str,
     parsed: Value,
@@ -455,6 +488,9 @@ async fn import_event(
         if new_seq > old_seq {
             patch.insert("sequence".into(), new_seq.into());
         }
+        if let Some(waiting) = approve_change(d, &old, &patch, names).await? {
+            return Ok(waiting);
+        }
         cal.update(&id, patch).await?;
         return Ok(json!({"kind": "event", "action": "cancelled",
             "note": "the event is kept, marked cancelled; delete it with delete_event if the user wants",
@@ -470,6 +506,9 @@ async fn import_event(
         return Ok(
             json!({"kind": "event", "action": "unchanged", "event": event_view(&old, names, false)}),
         );
+    }
+    if let Some(waiting) = approve_change(d, &old, &patch, names).await? {
+        return Ok(waiting);
     }
     let changed: Vec<String> = patch.keys().cloned().collect();
     cal.update(&id, patch).await?;

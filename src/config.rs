@@ -32,7 +32,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Serve MCP over Streamable HTTP (OAuth bridge, or static credentials when --jmap-server is set)
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Serve MCP on standard input and output (needs static credentials)
     Stdio(StaticArgs),
     /// Print the token protecting the /admin page
@@ -149,9 +149,51 @@ pub struct ServeArgs {
     #[arg(long, env = "JMAP_MCP_STATELESS")]
     pub stateless: bool,
     #[command(flatten)]
+    pub owner: OwnerArgs,
+    #[command(flatten)]
     pub agents: AgentArgs,
     #[command(flatten)]
     pub static_creds: StaticArgs,
+}
+
+/// The one person the OAuth bridge serves, and the credentials it reads their mailbox with.
+#[derive(Debug, Args, Clone, Default)]
+pub struct OwnerArgs {
+    /// Email address of the only person who may sign in. They prove who they are at their mail
+    /// server, which is asked for nothing but that
+    #[arg(long, env = "JMAP_MCP_OWNER")]
+    pub owner: Option<String>,
+    /// File holding an app password of the owner's mailbox that cannot send mail or change filters
+    /// or the automatic reply. The server refuses to work with one that can
+    #[arg(long, env = "JMAP_MCP_OWNER_APP_PASSWORD_FILE")]
+    pub owner_app_password_file: Option<PathBuf>,
+    /// Let Claude Code sign in too. Its redirect goes to a port of the computer it runs on, where
+    /// any local program could listen
+    #[arg(long, env = "JMAP_MCP_ALLOW_CLAUDE_CODE")]
+    pub allow_claude_code: bool,
+}
+
+impl OwnerArgs {
+    /// The owner, or None when neither setting is given.
+    pub fn config(&self) -> anyhow::Result<Option<crate::owner::Owner>> {
+        let email = self.owner.as_deref().unwrap_or_default().trim();
+        let (email, file) = match (email.is_empty(), &self.owner_app_password_file) {
+            (true, None) => return Ok(None),
+            (false, Some(f)) => (email, f),
+            _ => bail!("the owner needs both JMAP_MCP_OWNER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"),
+        };
+        crate::jmap::discover::domain(email).context("JMAP_MCP_OWNER")?;
+        let password = std::fs::read_to_string(file)
+            .with_context(|| format!("reading the app password from {}", file.display()))?
+            .trim()
+            .to_string();
+        ensure!(!password.is_empty(), "{} is empty", file.display());
+        Ok(Some(crate::owner::Owner::new(
+            email,
+            password,
+            self.allow_claude_code,
+        )))
+    }
 }
 
 /// Agents that sign in to the OAuth bridge as themselves. All four settings, or none.

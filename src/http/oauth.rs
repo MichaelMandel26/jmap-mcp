@@ -30,6 +30,7 @@ use crate::{
     backend::HOST_KIND,
     jmap::{self, discover},
     mailauth::{self, RegisterError, StaticCredentials},
+    owner,
     store::{self, Grant, Host, StoreError, random_token},
 };
 
@@ -73,9 +74,7 @@ pub async fn resource_metadata(State(app): State<Arc<App>>, headers: HeaderMap) 
 
 pub async fn auth_server_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let b = app.base(&headers);
-    cors(json_response(
-        StatusCode::OK,
-        json!({
+    let mut meta = json!({
             "issuer": b,
             "authorization_endpoint": format!("{b}/authorize"),
             "token_endpoint": format!("{b}/token"),
@@ -89,8 +88,13 @@ pub async fn auth_server_metadata(State(app): State<Arc<App>>, headers: HeaderMa
             "client_id_metadata_document_supported": true,
             "service_documentation": "https://github.com/emillindfors/jmap-rmcp",
             "authorization_response_iss_parameter_supported": true,
-        }),
-    ))
+    });
+    if app.owner.is_some()
+        && let Some(m) = meta.as_object_mut()
+    {
+        m.remove("registration_endpoint");
+    }
+    cors(json_response(StatusCode::OK, meta))
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -247,7 +251,16 @@ impl App {
     pub async fn lookup_client(&self, id: &str) -> anyhow::Result<store::Client> {
         let (st, _) = self.oauth().ok_or_else(|| anyhow::anyhow!("no OAuth"))?;
         if !id.starts_with("https://") {
+            // With an owner nobody registers; a client from before does not count.
+            if self.owner.is_some() {
+                anyhow::bail!("not a client of Claude");
+            }
             return st.client(id).await;
+        }
+        if let Some(o) = &self.owner
+            && !o.client_allowed(id)
+        {
+            anyhow::bail!("not a client of Claude");
         }
         if let Some((c, exp)) = self.cimd.lock().unwrap().get(id)
             && Instant::now() < *exp
@@ -269,10 +282,6 @@ impl App {
         if resp.status() != StatusCode::OK {
             anyhow::bail!("client metadata document: HTTP {}", resp.status().as_u16());
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > 5 << 10 {
-            anyhow::bail!("client metadata document too large");
-        }
         #[derive(Deserialize)]
         struct Doc {
             #[serde(default)]
@@ -286,7 +295,7 @@ impl App {
             #[serde(default)]
             token_endpoint_auth_methods_supported: Vec<String>,
         }
-        let doc: Doc = serde_json::from_slice(&bytes)?;
+        let doc: Doc = jmap::read_json(resp, 5 << 10).await?;
         if doc.client_id != id
             || doc.redirect_uris.is_empty()
             || doc.redirect_uris.len() > 10
@@ -427,7 +436,11 @@ pub async fn authorize(
     if redirect.is_empty() && client.redirect_uris.len() == 1 {
         redirect = client.redirect_uris[0].clone();
     }
-    if !redirect_matches(&client.redirect_uris, &redirect) {
+    let allowed = app
+        .owner
+        .as_ref()
+        .is_none_or(|o| redirect_matches(&o.redirect_uris(), &redirect));
+    if !allowed || !redirect_matches(&client.redirect_uris, &redirect) {
         return pages::page(
             StatusCode::BAD_REQUEST,
             "Invalid redirect",
@@ -527,8 +540,22 @@ pub async fn authorize_submit(
         p.email = email;
         return pages::login(&f.request, &p, "Enter a valid email address.");
     };
+    // Before anything is looked up, so that nobody else can make this server call theirs.
+    if app.owner.as_ref().is_some_and(|o| !o.is(&email)) {
+        p.email = email;
+        return pages::login(
+            &f.request,
+            &p,
+            "This address cannot be used here: the server is for its owner only.",
+        );
+    }
     let srv = match app.env.discover(&email).await {
-        Ok(s) => s,
+        Ok(mut s) => {
+            if app.owner.is_some() {
+                owner::identity_only(&mut s.meta);
+            }
+            s
+        }
         Err(e) => {
             tracing::info!(%domain, "discovery failed: {e:#}");
             p.email = email;
@@ -771,18 +798,41 @@ async fn finish_callback(
             );
         }
     };
-    let sub = match mailauth::id_token_subject(&h.meta, &h.registration.client_id, &tok, &p.nonce) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(issuer = %p.issuer, "id token rejected: {e:#}");
+    let identity =
+        match mailauth::id_token_identity(&h.meta, &h.registration.client_id, &tok, &p.nonce) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(issuer = %p.issuer, "id token rejected: {e:#}");
+                return redirect_error(
+                    p,
+                    base,
+                    "access_denied",
+                    "the mail server did not issue a valid token",
+                );
+            }
+        };
+    if let Some(o) = &app.owner {
+        // The token is dropped here: it only proved who signed in.
+        let Some(id) = identity.filter(|i| i.verified_email.as_deref().is_some_and(|e| o.is(e)))
+        else {
+            tracing::warn!(issuer = %p.issuer, "somebody other than the owner signed in");
             return redirect_error(
                 p,
                 base,
                 "access_denied",
-                "the mail server did not issue a valid token",
+                "this server is for its owner only",
             );
+        };
+        return match st.upsert_user(&o.user_issuer(), &id.subject).await {
+            Ok(user_id) => issue_code(st, base, p, user_id).await,
+            Err(e) => Err(e),
         }
-    };
+        .unwrap_or_else(|e| {
+            tracing::error!("completing authorization: {e:#}");
+            redirect_error(p, base, "server_error", "")
+        });
+    }
+    let sub = identity.map(|i| i.subject);
     let mail_token = tok.token(None);
     let creds = StaticCredentials::bearer(&mail_token.access_token);
     let session = match creds {
@@ -853,23 +903,7 @@ async fn finish_callback(
             };
             return agents::open_page(st, base, &owner).await;
         }
-        let code = random_token("jmcp_c_");
-        st.save_code(
-            &code,
-            &Grant {
-                user_id,
-                client_id: p.client_id.clone(),
-                redirect_uri: p.redirect_uri.clone(),
-                code_challenge: p.code_challenge.clone(),
-                resource: p.resource.clone(),
-                scope: p.scope.clone(),
-                ..Default::default()
-            },
-            CODE_TTL,
-        )
-        .await?;
-        tracing::info!(issuer = %p.issuer, client = %p.client_name, "user authorized a client");
-        anyhow::Ok(redirect_with(p, base, &[("code", &code)]))
+        issue_code(st, base, p, user_id).await
     }
     .await;
     match result {
@@ -879,6 +913,32 @@ async fn finish_callback(
             redirect_error(p, base, "server_error", "")
         }
     }
+}
+
+/// Sends the client back with a code for a user who signed in.
+async fn issue_code(
+    st: &store::Store,
+    base: &str,
+    p: &Pending,
+    user_id: String,
+) -> anyhow::Result<Response> {
+    let code = random_token("jmcp_c_");
+    st.save_code(
+        &code,
+        &Grant {
+            user_id,
+            client_id: p.client_id.clone(),
+            redirect_uri: p.redirect_uri.clone(),
+            code_challenge: p.code_challenge.clone(),
+            resource: p.resource.clone(),
+            scope: p.scope.clone(),
+            ..Default::default()
+        },
+        CODE_TTL,
+    )
+    .await?;
+    tracing::info!(issuer = %p.issuer, client = %p.client_name, "user authorized a client");
+    Ok(redirect_with(p, base, &[("code", &code)]))
 }
 
 fn form_unescape(s: &str) -> String {

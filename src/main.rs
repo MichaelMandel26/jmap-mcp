@@ -11,6 +11,7 @@ mod jscal;
 mod mailauth;
 mod mailview;
 mod netguard;
+mod owner;
 mod pdf;
 mod store;
 mod tools;
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> anyhow::Result<()> {
     let g = cli.global;
     match cli.command {
-        Command::Serve(args) => serve(&g, args).await,
+        Command::Serve(args) => serve(&g, *args).await,
         Command::Stdio(args) => stdio(&g, args).await,
         Command::AdminToken => {
             let (master, _) = g.master()?;
@@ -104,7 +105,17 @@ fn shutdown_token() -> CancellationToken {
     ct
 }
 
+/// This build cannot send, so asking for it is a mistake worth stopping at.
+fn send_enabled(g: &Global) -> anyhow::Result<bool> {
+    if g.enable_send && tools::policy::LOCKED {
+        bail!("this server cannot send mail: leave out --enable-send (JMAP_MCP_ENABLE_SEND)");
+    }
+    Ok(g.enable_send)
+}
+
 async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
+    let send_enabled = send_enabled(g)?;
+    let owner = args.owner.config()?.map(Arc::new);
     let env = Env::new(g.net()?);
     let agents = args.agents.config()?;
     #[allow(clippy::type_complexity)]
@@ -115,6 +126,11 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         &'static str,
         Option<Arc<Store>>,
     ) = if args.static_creds.enabled() {
+        if owner.is_some() {
+            bail!(
+                "leave out either the owner (JMAP_MCP_OWNER...) or the static credentials (JMAP_MCP_JMAP_...)"
+            );
+        }
         if agents.is_some() {
             bail!(
                 "agents sign in to the OAuth bridge: leave out either their settings (JMAP_MCP_AGENT...) or the static credentials"
@@ -152,6 +168,14 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
             db,
         )
     } else {
+        if owner.is_none() && tools::policy::LOCKED {
+            bail!(
+                "this server serves one person: set JMAP_MCP_OWNER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"
+            );
+        }
+        if owner.is_some() && agents.is_some() {
+            bail!("agents cannot be used on a server with an owner (JMAP_MCP_AGENT...)");
+        }
         let (master, source) = g.master()?;
         tracing::info!(key = %source, "master key loaded");
         let target = g.db_target()?;
@@ -179,7 +203,19 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
             // Now, so that a wrong issuer shows in the log before an agent calls.
             tokio::spawn(async move { a.prepare().await });
         }
-        let b = Arc::new(OAuthBackend::new(st.clone(), env.clone(), agents));
+        let mut b = OAuthBackend::new(st.clone(), env.clone(), agents);
+        if let Some(o) = &owner {
+            b = b.with_owner(o.clone());
+            tracing::info!(owner = %o.email, "only the owner may sign in");
+            // Now, so that a wrong app password shows before the first call. A mail server that is
+            // down is no reason to stop: the same check runs on every call.
+            match b.owner_account(o).await {
+                Ok(_) => tracing::info!("the app password works and cannot send mail"),
+                Err(e) if e.is::<owner::TooPowerful>() => return Err(e),
+                Err(e) => tracing::warn!("the owner's mailbox cannot be opened yet: {e:#}"),
+            }
+        }
+        let b = Arc::new(b);
         (
             http::Auth::OAuth {
                 store: st.clone(),
@@ -193,7 +229,7 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
     };
     let server = MailServer::new(Options {
         backend: backend.clone(),
-        send_enabled: g.enable_send,
+        send_enabled,
         archive: archive(g)?,
         files_url: g.files_url()?,
         mode,
@@ -207,7 +243,8 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         backend,
         keys,
         env,
-        g.enable_send,
+        send_enabled,
+        owner,
     );
     http::serve(app, server, &args.listen, args.stateless, shutdown_token()).await
 }
@@ -244,7 +281,7 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
     };
     let server = MailServer::new(Options {
         backend: b,
-        send_enabled: g.enable_send,
+        send_enabled: send_enabled(g)?,
         archive: archive(g)?,
         files_url: g.files_url()?,
         mode: "stdio",

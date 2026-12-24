@@ -13,6 +13,7 @@ mod drive;
 mod extra;
 mod filters;
 mod import;
+pub mod policy;
 mod push;
 mod read;
 mod sharing;
@@ -290,7 +291,7 @@ impl MailServer {
         if caps.contains(jmap::CAP_CALENDARS) || caps.contains(jmap::CAP_CONTACTS) {
             tools.push(import::import_tool());
         }
-        tools
+        policy::restrict(tools)
     }
 
     async fn dispatch(
@@ -299,6 +300,7 @@ impl MailServer {
         args: Value,
         d: &mut Dialog<'_>,
     ) -> Result<CallToolResult, Stop> {
+        policy::check(name, &args)?;
         match name {
             "list_accounts" => self.list_accounts(d, parse(args)?).await,
             "list_identities" => self.list_identities(d, parse(args)?).await,
@@ -433,7 +435,14 @@ impl ServerHandler for MailServer {
         );
         info.server_info =
             Implementation::new("jmap-rmcp", env!("CARGO_PKG_VERSION")).with_title("JMAP mail");
-        info.instructions = Some(INSTRUCTIONS.into());
+        info.instructions = Some(
+            if policy::LOCKED {
+                policy::INSTRUCTIONS
+            } else {
+                INSTRUCTIONS
+            }
+            .into(),
+        );
         info
     }
 

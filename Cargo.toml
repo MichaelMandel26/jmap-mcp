@@ -13,6 +13,10 @@ categories = ["email", "network-programming"]
 name = "jmap-rmcp"
 path = "src/main.rs"
 
+[features]
+# Upstream's behaviour, for upstream's end-to-end tests. Refused in release builds.
+upstream-tests = []
+
 [dependencies]
 rmcp = { version = "3.13", features = ["server", "transport-streamable-http-server", "transport-io", "request-state", "elicitation"] }
 axum = { version = "0.8", features = ["form", "query", "json", "tokio", "http1", "http2"] }
@@ -32,7 +36,7 @@ anyhow = "1"
 thiserror = "2"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
 hmac = "0.12"

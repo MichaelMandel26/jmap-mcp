@@ -4,3 +4,6 @@
 *.db-*
 /data
 __pycache__/
+
+/deploy/app-password
+/deploy/.env

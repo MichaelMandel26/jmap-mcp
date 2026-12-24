@@ -21,7 +21,8 @@ docker rm -f jmap-rmcp-pg >/dev/null 2>&1 || true
 docker run -d --name jmap-rmcp-pg -e POSTGRES_USER=mcp -e POSTGRES_PASSWORD=mcppw -e POSTGRES_DB=mcp \
   -p 127.0.0.1:55432:5432 "$pg_image" >/dev/null
 
-cargo build --manifest-path "$root/Cargo.toml"
+# These are upstream's tests, of tools this fork leaves out: see src/tools/policy.rs.
+cargo build --features upstream-tests --manifest-path "$root/Cargo.toml"
 bin="$root/target/debug/jmap-rmcp"
 (cd "$work" && python3 "$here/stalwart.py" > stalwart.json)
 pw=$(python3 -c "import json;print(json.load(open('$work/stalwart.json'))['password'])")

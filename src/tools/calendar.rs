@@ -910,6 +910,23 @@ fn jmap_key(ev: &Value, want: &str) -> String {
         .unwrap_or_else(|| want.to_string())
 }
 
+/// A change in words short enough for a confirmation.
+pub(super) fn describe(patch: &Map<String, Value>) -> String {
+    let mut out = patch
+        .iter()
+        .map(|(k, v)| match v {
+            Value::Null => format!("{k} removed"),
+            Value::String(s) => format!("{k} = {}", s.chars().take(100).collect::<String>()),
+            v => format!(
+                "{k} = {}",
+                v.to_string().chars().take(100).collect::<String>()
+            ),
+        })
+        .collect::<Vec<_>>();
+    out.sort();
+    out.join("; ")
+}
+
 impl MailServer {
     /// Invitations, changes and cancellations go out as messages: like send_email, they need
     /// sending to be enabled and the user's confirmation.
@@ -1472,6 +1489,25 @@ impl MailServer {
                     "the participants were not told of the change: sending is disabled on this server",
                 );
             }
+        }
+        // Other people's plans hang on it, so the user decides, even though nobody is told.
+        if super::policy::LOCKED
+            && !matches!(
+                super::sharing::role(&ev, &me),
+                super::sharing::Role::Private
+            )
+        {
+            let title = ev["title"].as_str().unwrap_or_default();
+            d.confirm_or_arg(
+                "confirm_update_event",
+                &format!(
+                    "Change \"{title}\", an event with other participants? They are not told. The change: {}",
+                    describe(&patch)
+                ),
+                input.confirm,
+                "Changing an event with other participants",
+            )
+            .await?;
         }
         c.update_with(&input.id, patch, !notified.is_empty())
             .await?;

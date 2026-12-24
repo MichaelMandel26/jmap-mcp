@@ -18,8 +18,9 @@ use crate::{
     jmap::{self, discover},
     mailauth::{self, Env, SignInEnded, StaticCredentials, TokenSource},
     mailview::Attachment,
+    owner::{self, Owner},
     store::{self, Keys, Store},
-    tools::{Account, Backend, UserCtx},
+    tools::{Account, Backend, UserCtx, policy::LOCKED},
 };
 
 pub const HOST_KIND: &str = "web";
@@ -94,6 +95,8 @@ pub struct OAuthBackend {
     /// Agents that sign in as themselves, when the operator listed any.
     pub agents: Option<Arc<Agents>>,
     clients: Mutex<HashMap<String, Arc<jmap::Client>>>,
+    /// The one person served, whose mailbox is read with an app password.
+    owner: Option<Arc<Owner>>,
 }
 
 impl OAuthBackend {
@@ -103,7 +106,45 @@ impl OAuthBackend {
             env,
             agents,
             clients: Mutex::new(HashMap::new()),
+            owner: None,
         }
+    }
+
+    pub fn with_owner(mut self, owner: Arc<Owner>) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// The owner's mailbox, opened with the app password after checking what it may do.
+    pub async fn owner_account(&self, owner: &Owner) -> anyhow::Result<Account> {
+        let cached = self.clients.lock().unwrap().get(&owner.email).cloned();
+        let client = match cached {
+            Some(c) => c,
+            None => {
+                let url = discover::session_url(&self.env.http, &owner.email).await?;
+                let c = Arc::new(jmap::Client::new(
+                    self.env.http.clone(),
+                    self.env.net.clone(),
+                    url,
+                    Arc::new(StaticCredentials::basic(&owner.email, owner.password())),
+                ));
+                self.clients
+                    .lock()
+                    .unwrap()
+                    .insert(owner.email.clone(), c.clone());
+                c
+            }
+        };
+        let session = client.session().await?;
+        owner::check_session(&session)?;
+        if session.username.contains('@') && !owner.is(&session.username) {
+            bail!("the app password belongs to another mailbox than the owner's");
+        }
+        Ok(Account {
+            email: owner.email.clone(),
+            client,
+            is_default: true,
+        })
     }
 
     /// Drops the cached client of an account after its owner re-authorized.
@@ -232,6 +273,14 @@ impl mailauth::TokenStore for AccountTokens {
 impl Backend for OAuthBackend {
     fn accounts<'a>(&'a self, user: &'a UserCtx) -> BoxFuture<'a, anyhow::Result<Vec<Account>>> {
         Box::pin(async move {
+            if let Some(o) = &self.owner {
+                // Only a sign-in as this owner counts, not one from before the owner was set.
+                let issuer = self.store.user_issuer(&user.user_id).await?;
+                if !issuer.is_some_and(|i| i == o.user_issuer()) {
+                    bail!("this sign-in is not the owner's: sign in again");
+                }
+                return Ok(vec![self.owner_account(o).await?]);
+            }
             let mut out = Vec::new();
             for a in self.store.accounts(&user.user_id).await? {
                 // An agent has the one mailbox it named, whatever else its owner connected.
@@ -254,6 +303,13 @@ impl Backend for OAuthBackend {
         email: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            if let Some(o) = &self.owner {
+                return if o.is(email) {
+                    Ok(())
+                } else {
+                    Err(anyhow!("unknown account {email:?}"))
+                };
+            }
             if let Some(g) = &user.agent {
                 // Its only mailbox is its default; the owner's own choice stays.
                 return if email.eq_ignore_ascii_case(&g.mailbox) {
@@ -340,6 +396,9 @@ impl StaticBackend {
             .await
             .with_context(|| format!("connecting to {session_url}"))?;
         client.mail_account().await?;
+        if LOCKED {
+            owner::check_session(&session)?;
+        }
         let email = match (&args.jmap_email, &args.jmap_username) {
             (Some(e), _) => e.clone(),
             _ if session.username.contains('@') => session.username.clone(),

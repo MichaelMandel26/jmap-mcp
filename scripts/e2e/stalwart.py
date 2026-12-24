@@ -2,7 +2,7 @@
 """Start a disposable Stalwart, bootstrap it, create a user and seed messages. Prints JSON."""
 import base64, json, os, secrets, ssl, subprocess, sys, time, urllib.request
 
-IMAGE = os.environ.get("STALWART_IMAGE", "ghcr.io/stalwartlabs/stalwart:latest")
+IMAGE = os.environ.get("STALWART_IMAGE", "ghcr.io/stalwartlabs/stalwart:v1.3.2")
 NAME = "jmap-rmcp-test"
 HOST, DOMAIN = "mail.example.test", "example.test"
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE

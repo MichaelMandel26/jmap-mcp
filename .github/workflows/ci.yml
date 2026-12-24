@@ -14,3 +14,31 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # The server as it is meant to run, against the Stalwart version in use.
+  owner:
+    runs-on: ubuntu-latest
+    env:
+      STALWART_VERSION: v1.3.2
+      STALWART_SHA256: 93f67daa04f446db3ed077549e116f0aa8cd25e23fc8d26616fcfcdc5c56aa45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - name: Get Stalwart
+        run: |
+          mkdir /tmp/stalwart && cd /tmp/stalwart
+          curl -fsSLo s.tar.gz "https://github.com/stalwartlabs/stalwart/releases/download/$STALWART_VERSION/stalwart-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$STALWART_SHA256  s.tar.gz" | sha256sum -c
+          tar xzf s.tar.gz && chmod +x stalwart
+      - run: sudo STALWART_BIN=/tmp/stalwart/stalwart BIN=target/debug/jmap-rmcp python3 scripts/e2e/owner_test.py
+
+  # Upstream's tests of the code this fork shares with it.
+  upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/e2e/run.sh

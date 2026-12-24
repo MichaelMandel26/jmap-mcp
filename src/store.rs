@@ -362,6 +362,15 @@ impl Store {
             .text(0)
     }
 
+    /// The issuer a user signed in at, as given to [`Store::upsert_user`].
+    pub async fn user_issuer(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.db
+            .opt("SELECT issuer FROM users WHERE id = $1", params![id])
+            .await?
+            .map(|r| r.text(0))
+            .transpose()
+    }
+
     pub async fn user_exists(&self, id: &str) -> bool {
         self.db
             .opt("SELECT 1 FROM users WHERE id = $1", params![id])

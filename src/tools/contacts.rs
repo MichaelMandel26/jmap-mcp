@@ -1321,6 +1321,19 @@ impl MailServer {
             return Err(Stop::msg("nothing to change: give at least one field"));
         }
         if !patch.is_empty() {
+            if super::policy::LOCKED {
+                d.confirm_or_arg(
+                    "confirm_update_contact",
+                    &format!(
+                        "Change the contact {}? The change: {}",
+                        card_name(&card),
+                        super::calendar::describe(&patch)
+                    ),
+                    false,
+                    "Changing a contact",
+                )
+                .await?;
+            }
             c.update(&input.id, patch).await?;
         }
         let updated = c.card(&input.id).await?;

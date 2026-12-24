@@ -489,7 +489,7 @@ impl Response {
     }
 }
 
-async fn read_json<T: DeserializeOwned>(
+pub(crate) async fn read_json<T: DeserializeOwned>(
     resp: reqwest::Response,
     limit: usize,
 ) -> anyhow::Result<T> {
