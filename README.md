@@ -7,10 +7,10 @@ the next section holds.
 
 ## This fork
 
-**What Claude can do.** Read, search, mark and move mail, move mail to the trash, write drafts, add events and
-contacts, import bookings from mail, and check for news on a schedule (`whats_new`).
+**What Claude can do.** Read, search, mark and move mail, move mail to the trash, write drafts, add events,
+tasks and contacts, mark tasks as done, import bookings from mail, and check for news on a schedule (`whats_new`).
 
-**What asks the owner first.** Changing or deleting a contact or an event, whether the assistant or an email wants
+**What asks the owner first.** Changing or deleting a contact, an event or a task, whether the assistant or an email wants
 it, and adding anything to a calendar or address book that other people can read. The question shows the whole
 change. When nobody can be asked, as in a scheduled run, these fail. Upstream lets the assistant confirm for the
 user then; this fork does not.
@@ -33,6 +33,13 @@ there is gone then unless somebody looks before. It also sends the reminders of 
 file asks for that. This server leaves such reminders out, but another program that adds the file does not: leave
 `allowExternalRcpts` of its `CalendarAlarm` settings off, as it is by default. Mail moved to a folder that the owner
 shared is seen by those it is shared with.
+
+### Tasks
+
+Tasks are kept in the calendars, where programs that speak CalDAV see them too (Stalwart keeps them as VTODO).
+`list_tasks`, `create_task`, `complete_task` and `update_task` are this fork's own; `delete_event` deletes tasks as well.
+Two limits: tasks that repeat cannot be made here, and Stalwart does not say over JMAP that a task made elsewhere
+repeats, so marking one as done ends the whole series.
 
 ### The app password
 

@@ -166,6 +166,7 @@ fn dropped(key: &str) -> bool {
 
 /// Properties cleared on an update when the new version no longer has them.
 const RESET: &[&str] = &[
+    "due",
     "description",
     "locations",
     "virtualLocations",

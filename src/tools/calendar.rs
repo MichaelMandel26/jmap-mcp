@@ -19,7 +19,7 @@ use super::{
     Account, MailServer, Stop,
     approve::{Place, describe, named, quoted, readers},
     dialog::Dialog,
-    json, read_only, tool,
+    json, read_only, tasks, tool,
 };
 use crate::{
     jmap::{self, Client, Request, set_errors, types::GetResponse},
@@ -37,7 +37,7 @@ pub fn tools() -> Vec<Tool> {
         tool::<SearchEventsInput>(
             "search_events",
             format!(
-                "Find calendar events in a time range (default: the next 30 days) and/or by text. Recurring events are listed once, with their recurrence. Text search can miss events changed in the last few seconds; time-range search does not.{}",
+                "Find calendar events in a time range (default: the next 30 days) and/or by text. Recurring events are listed once, with their recurrence. Tasks due in the range are listed too, with type task. Text search can miss events changed in the last few seconds; time-range search does not.{}",
                 super::UNTRUSTED_CAL
             ),
             read_only("Search events"),
@@ -305,7 +305,7 @@ impl CalContext {
     }
 
     /// Rewrites an event of an account to shown ids (its id and calendar ids).
-    fn show_event(&self, account: &str, mut ev: Value) -> Value {
+    pub fn show_event(&self, account: &str, mut ev: Value) -> Value {
         if account == self.id {
             return ev;
         }
@@ -688,6 +688,9 @@ fn reminders(ev: &Value) -> Vec<i64> {
 
 /// A compact view of an event for the assistant.
 pub fn event_view(ev: &Value, cals: &HashMap<String, String>, full: bool) -> Value {
+    if tasks::is_task(ev) {
+        return tasks::task_view(ev, cals, full);
+    }
     let mut v = json!({"id": ev["id"], "title": ev["title"].as_str().unwrap_or("(no title)")});
     let start = event_start(ev);
     if let Some(s) = &start {
@@ -1314,6 +1317,11 @@ impl MailServer {
     ) -> Result<CallToolResult, Stop> {
         let c = self.cal(d, input.account.as_deref()).await?;
         let ev = c.event(&input.id).await?;
+        if tasks::is_task(&ev) {
+            return Err(Stop::msg(
+                "this is a task: use update_task or complete_task",
+            ));
+        }
         let mut patch = Map::new();
         if let Some(t) = &input.title {
             if t.trim().is_empty() {
@@ -1622,10 +1630,12 @@ impl MailServer {
                     .flatten()
                     .filter_map(|n| n.as_str().map(named))
                     .collect();
+                let when = v["start"].as_str().or(v["due"].as_str());
                 format!(
-                    "- {} {}{}, calendar {}.{}",
+                    "- {}{} {}{}, calendar {}.{}",
+                    if tasks::is_task(e) { "task " } else { "" },
                     named(v["title"].as_str().unwrap_or_default()),
-                    v["start"].as_str().unwrap_or_default(),
+                    when.unwrap_or_default(),
                     all_occurrences(e),
                     of.join(", "),
                     readers(&shared, e, "calendarIds")
@@ -1644,7 +1654,11 @@ impl MailServer {
             }
         }
         let send = !told.is_empty() && self.inner.send_enabled;
-        let mut msg = format!("Delete {} event(s)?\n{}", events.len(), lines.join("\n"));
+        let mut msg = format!(
+            "Delete {} event(s) or task(s)?\n{}",
+            events.len(),
+            lines.join("\n")
+        );
         if send {
             msg.push_str(&format!(
                 "\n{} will be told that it is cancelled.",

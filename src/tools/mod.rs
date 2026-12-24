@@ -18,6 +18,7 @@ pub mod policy;
 mod push;
 mod read;
 mod sharing;
+mod tasks;
 mod write;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -280,6 +281,7 @@ impl MailServer {
         }
         if caps.contains(jmap::CAP_CALENDARS) {
             tools.extend(calendar::tools());
+            tools.extend(tasks::tools());
             tools.extend(sharing::calendar_tools());
         }
         if caps.contains(jmap::CAP_CONTACTS) {
@@ -328,6 +330,10 @@ impl MailServer {
             "create_event" => self.create_event(d, parse(args)?).await,
             "update_event" => self.update_event(d, parse(args)?).await,
             "delete_event" => self.delete_event(d, parse(args)?).await,
+            "list_tasks" => self.list_tasks(d, parse(args)?).await,
+            "create_task" => self.create_task(d, parse(args)?).await,
+            "complete_task" => self.complete_task(d, parse(args)?).await,
+            "update_task" => self.update_task(d, parse(args)?).await,
             "share_calendar" => self.share_calendar(d, parse(args)?).await,
             "respond_to_invitation" => self.respond_to_invitation(d, parse(args)?).await,
             "find_free_time" => self.find_free_time(d, parse(args)?).await,

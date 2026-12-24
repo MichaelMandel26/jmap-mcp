@@ -423,12 +423,36 @@ def main():
     assert "They are not told" in asked[-1], asked[-1]
     print("ok: events with others need the user")
 
+    # Tasks.
+    new = lambda **k: ok(m.call("create_task", k))
+    tax = new(title="Taxes", due="2027-02-01T10:00", time_zone="Europe/Berlin", priority="high", description="form")["task"]
+    assert new(title="taxes", due="2027-02-01T10:00", time_zone="Europe/Berlin")["created"] is False
+    new(title="Someday")
+    old = new(title="Late", due="2026-01-05")["task"]["id"]
+    listed = lambda **k: ok(m.call("list_tasks", k))["tasks"]
+    assert [(t["title"], t.get("overdue", False)) for t in listed()] == [("Late", True), ("Taxes", False), ("Someday", False)], listed()
+    assert [t["title"] for t in listed(due_before="2026-01-05")] == [] and [t["title"] for t in listed(due_before="2026-01-06")] == ["Late"]
+    assert [t["title"] for t in listed(text="FORM")] == ["Taxes"] and "Dentist" not in json.dumps(listed(include_done=True))
+    assert ok(m.call("complete_task", {"ids": [old]}))["tasks"][0]["done"]
+    assert "Late" not in json.dumps(listed()) and "Late" in json.dumps(listed(include_done=True))
+    assert not ok(m.call("complete_task", {"ids": [old], "done": False}))["tasks"][0]["done"]
+    refused(m.call("complete_task", {"ids": [old, team]}), "not a task")
+    refused(m.call("update_task", {"id": tax["id"], "title": "Hacked"}), "approval")
+    refused(m.call("update_event", {"id": tax["id"], "title": "Hacked"}), "update_task")
+    refused(m.call("delete_event", {"ids": [old]}), "approval")
+    r = ok(u.call("update_task", {"id": tax["id"], "due": "", "priority": "low"}, on_request=answer(True)))["task"]
+    assert "due" not in r and r["priority"] == "low" and "due: remove" in asked[-1], (r, asked[-1])
+    ok(u.call("delete_event", {"ids": [old]}, on_request=answer(True)))
+    assert 'task "Late"' in asked[-1] and "Late" not in json.dumps(listed()), asked[-1]
+    print("ok: tasks can be listed, added and done, and changed with the user's yes")
+
     # A calendar that others read is a way out for the content of mail.
     bob = req(base + "/jmap/session", STRANGER, PW)["primaryAccounts"]["urn:ietf:params:jmap:mail"]
     r = jmap(base, OWNER, PW, ("Calendar/set", {"accountId": acct, "create": {"f": {"name": "Family", "shareWith": {bob: {"mayReadItems": True}}}}}))[0]
     assert r.get("created"), r
     leak = {"title": "Secret", "start": "2027-01-20", "calendar": "Family"}
     refused(m.call("create_event", leak), "approval")
+    refused(m.call("create_task", {"title": "Secret", "calendar": "Family"}), "approval")
     r = ok(m.call("import_from_email", {"email_id": mails[5], "calendar": "Family"}))["results"][0]
     assert r["action"] == "not_created" and "approval" in r["reason"], r
     leaked = ok(u.call("create_event", leak, on_request=answer(True)))["event"]["id"]
