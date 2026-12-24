@@ -5,6 +5,7 @@
 //! tools follow the capabilities the user's accounts announce.
 
 mod accounts;
+mod approve;
 mod calendar;
 mod changes;
 mod contacts;
@@ -467,7 +468,8 @@ impl ServerHandler for MailServer {
         let mut d = match Dialog::new(
             &ctx,
             &self.inner.codec,
-            format!("{}\u{0}{name}", user.caller()),
+            // With the arguments, so that a yes to one call never counts for another.
+            format!("{}\u{0}{name}\u{0}{args}", user.caller()),
             user,
             request.request_state.as_deref(),
             request.input_responses.as_ref(),

@@ -5,7 +5,7 @@
 //! is ever sent to the organizer. An event already in the calendar (same UID) is updated, which
 //! is how airlines and booking sites deliver schedule changes and cancellations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     MailServer, Stop,
-    calendar::{CalContext, event_view},
+    approve::{describe, named},
+    calendar::{CalContext, CalendarInfo, event_view},
     contacts::card_view,
     dialog::Dialog,
     json, tool,
@@ -127,7 +128,7 @@ fn find_parts(structure: &Value, out: &mut Vec<Part>) {
 }
 
 /// Properties of a parsed event that make it a scheduling message rather than a private event,
-/// or that the server sets.
+/// that the server sets, or that make it send something.
 const DROPPED: &[&str] = &[
     "id",
     "baseEventId",
@@ -149,7 +150,18 @@ const DROPPED: &[&str] = &[
     "utcStart",
     "utcEnd",
     "blobId",
+    // The server sends reminders of the kind "email" itself, to whom and with the words the file
+    // says, whatever this server may do. Patches in other languages could bring them back.
+    "alerts",
+    "useDefaultAlerts",
+    "localizations",
 ];
+
+/// Whether a property, or a patch of something inside it ("alerts/a1/action"), is dropped.
+fn dropped(key: &str) -> bool {
+    let top = key.trim_start_matches('/').split('/').next();
+    top.is_some_and(|t| DROPPED.contains(&t))
+}
 
 /// Properties cleared on an update when the new version no longer has them.
 const RESET: &[&str] = &[
@@ -170,11 +182,11 @@ const RESET: &[&str] = &[
 pub fn private_event(mut ev: Value) -> (Value, Option<String>) {
     let method = ev["method"].as_str().map(str::to_ascii_lowercase);
     if let Some(m) = ev.as_object_mut() {
-        m.retain(|k, v| !v.is_null() && !DROPPED.contains(&k.as_str()));
+        m.retain(|k, v| !v.is_null() && !dropped(k));
         if let Some(Value::Object(ov)) = m.get_mut("recurrenceOverrides") {
             for o in ov.values_mut() {
                 if let Some(o) = o.as_object_mut() {
-                    o.retain(|k, _| !DROPPED.contains(&k.as_str()));
+                    o.retain(|k, _| !dropped(k));
                 }
             }
         }
@@ -201,6 +213,16 @@ fn diff(old: &Value, new: &Value) -> Map<String, Value> {
         }
     }
     patch
+}
+
+/// When the reminders of an event go off.
+fn offsets(ev: &Value) -> BTreeSet<&str> {
+    ev["alerts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|a| a["trigger"]["offset"].as_str())
+        .collect()
 }
 
 fn is_cancelled(ev: &Value, method: Option<&str>) -> bool {
@@ -281,7 +303,7 @@ impl MailServer {
                     let out = import_event(
                         d,
                         &cal,
-                        &calendar.id,
+                        &calendar,
                         ev,
                         input.reminders_minutes.as_deref(),
                         &names,
@@ -349,6 +371,7 @@ impl MailServer {
                     if card.get("@type").is_none() {
                         card["@type"] = "Card".into();
                     }
+                    d.approve_place(book.place(), &card).await?;
                     let id = con.create(card).await?;
                     results.push(json!({"kind": "contact", "action": "created", "contact": card_view(&con.card(&id).await?, &names, false)}));
                 }
@@ -404,13 +427,13 @@ async fn approve_change(
     }
     let view = event_view(old, names, false);
     let msg = format!(
-        "An email wants to change \"{}\" ({}) in the calendar. Allow it? The change: {}",
-        view["title"].as_str().unwrap_or_default(),
+        "An email wants to change the event {} ({}) in the calendar. Allow it?\n{}",
+        named(view["title"].as_str().unwrap_or_default()),
         view["start"].as_str().unwrap_or_default(),
-        super::calendar::describe(patch)
+        describe(old, patch)
     );
     match d
-        .confirm_or_arg("confirm_import_change", &msg, false, "Changing an event")
+        .approve("confirm_import_change", &msg, "Changing an event")
         .await
     {
         Ok(()) => Ok(None),
@@ -423,7 +446,7 @@ async fn approve_change(
 async fn import_event(
     d: &mut Dialog<'_>,
     cal: &CalContext,
-    calendar_id: &str,
+    calendar: &CalendarInfo,
     parsed: Value,
     reminders: Option<&[u32]>,
     names: &HashMap<String, String>,
@@ -457,10 +480,11 @@ async fn import_event(
                 json!({"kind": "event", "action": "skipped", "reason": "this is a reply to an invitation, not an event", "title": ev["title"]}),
             );
         }
-        ev["calendarIds"] = json!({calendar_id: true});
+        ev["calendarIds"] = json!({calendar.id.clone(): true});
         if ev.get("@type").is_none() {
             ev["@type"] = "Event".into();
         }
+        d.approve_place(calendar.place(), &ev).await?;
         let id = cal.create(ev).await?;
         return Ok(
             json!({"kind": "event", "action": "created", "event": event_view(&cal.event(&id).await?, names, false)}),
@@ -497,8 +521,8 @@ async fn import_event(
             "event": event_view(&cal.event(&id).await?, names, false)}));
     }
     let mut patch = diff(&old, &ev);
-    // Keep the user's own reminders unless the new version or the call brings some.
-    if reminders.is_none() && ev.get("alerts").is_none() {
+    // The server stores a reminder with less detail than it was given.
+    if offsets(&old) == offsets(&ev) {
         patch.remove("alerts");
         patch.remove("useDefaultAlerts");
     }
@@ -553,6 +577,8 @@ mod tests {
     #[test]
     fn private_copies() {
         let parsed = json!({"@type": "Event", "uid": "u1", "title": "Flight", "method": "request", "id": null,
+            "alerts": {"a": {"action": "email"}}, "useDefaultAlerts": true, "localizations": {"de": {"alerts/a/action": "email"}},
+            "recurrenceOverrides": {"2027-01-01T10:00:00": {"title": "Late", "alerts": {}, "alerts/a/action": "email", "/participants/x": {}}},
             "participants": {"p": {}}, "organizerCalendarAddress": "mailto:x@y", "start": "2026-12-22T10:15:00", "isDraft": null});
         let (ev, method) = private_event(parsed);
         assert_eq!(method.as_deref(), Some("request"));
@@ -562,6 +588,20 @@ mod tests {
                 && ev.get("method").is_none()
         );
         assert_eq!(ev["uid"], "u1");
+        // Nothing the server would send later stays, not even for a single occurrence.
+        let all = ev.to_string();
+        for word in [
+            "alerts",
+            "useDefaultAlerts",
+            "localizations",
+            "participants",
+        ] {
+            assert!(!all.contains(word), "{word} in {all}");
+        }
+        assert_eq!(
+            ev["recurrenceOverrides"]["2027-01-01T10:00:00"],
+            json!({"title": "Late"})
+        );
         let old = json!({"id": "e", "uid": "u1", "title": "Flight", "start": "2026-12-22T09:00:00", "description": "old", "alerts": {"a": {}}});
         let p = diff(&old, &ev);
         assert_eq!(p.get("start"), Some(&json!("2026-12-22T10:15:00")));

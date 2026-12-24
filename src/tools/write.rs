@@ -606,9 +606,11 @@ impl MailServer {
         if !input.permanent {
             let list = m.mailboxes().await?;
             let trash = find_mailbox(&list, "trash").map_err(|_| {
-                Stop::msg(
-                    "this account has no trash mailbox; use permanent=true to destroy the emails",
-                )
+                Stop::msg(if super::policy::LOCKED {
+                    "this account has no trash mailbox"
+                } else {
+                    "this account has no trash mailbox; use permanent=true to destroy the emails"
+                })
             })?;
             let mut out = m
                 .patch_emails(&input.ids, json!({"mailboxIds": {trash.id.clone(): true}}))

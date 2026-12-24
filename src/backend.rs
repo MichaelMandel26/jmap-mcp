@@ -121,7 +121,7 @@ impl OAuthBackend {
         let client = match cached {
             Some(c) => c,
             None => {
-                let url = discover::session_url(&self.env.http, &owner.email).await?;
+                let url = owner.session_url(&self.env).await?;
                 let c = Arc::new(jmap::Client::new(
                     self.env.http.clone(),
                     self.env.net.clone(),
@@ -135,8 +135,8 @@ impl OAuthBackend {
                 c
             }
         };
+        owner::check_permissions(&client.permissions().await?)?;
         let session = client.session().await?;
-        owner::check_session(&session)?;
         if session.username.contains('@') && !owner.is(&session.username) {
             bail!("the app password belongs to another mailbox than the owner's");
         }
@@ -276,7 +276,7 @@ impl Backend for OAuthBackend {
             if let Some(o) = &self.owner {
                 // Only a sign-in as this owner counts, not one from before the owner was set.
                 let issuer = self.store.user_issuer(&user.user_id).await?;
-                if !issuer.is_some_and(|i| i == o.user_issuer()) {
+                if !issuer.is_some_and(|i| o.accepts(&i)) {
                     bail!("this sign-in is not the owner's: sign in again");
                 }
                 return Ok(vec![self.owner_account(o).await?]);
@@ -397,7 +397,7 @@ impl StaticBackend {
             .with_context(|| format!("connecting to {session_url}"))?;
         client.mail_account().await?;
         if LOCKED {
-            owner::check_session(&session)?;
+            owner::check_permissions(&client.permissions().await?)?;
         }
         let email = match (&args.jmap_email, &args.jmap_username) {
             (Some(e), _) => e.clone(),
@@ -421,7 +421,12 @@ impl StaticBackend {
 
 impl Backend for StaticBackend {
     fn accounts<'a>(&'a self, _user: &'a UserCtx) -> BoxFuture<'a, anyhow::Result<Vec<Account>>> {
-        Box::pin(std::future::ready(Ok(vec![self.account.clone()])))
+        Box::pin(async move {
+            if LOCKED {
+                owner::check_permissions(&self.account.client.permissions().await?)?;
+            }
+            Ok(vec![self.account.clone()])
+        })
     }
 
     fn set_default<'a>(

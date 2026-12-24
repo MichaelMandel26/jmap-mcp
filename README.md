@@ -10,12 +10,14 @@ the next section holds.
 **What Claude can do.** Read, search, mark and move mail, move mail to the trash, write drafts, add events and
 contacts, import bookings from mail, and check for news on a schedule (`whats_new`).
 
-**What asks the owner first.** Changing or deleting a contact, deleting an event, changing an event with other
-participants, and any change an email wants to make to an event that is already in the calendar. When nobody can
-be asked, as in a scheduled run, these fail. Upstream lets the assistant confirm for the user then; this fork does not.
+**What asks the owner first.** Changing or deleting a contact or an event, whether the assistant or an email wants
+it, and adding anything to a calendar or address book that other people can read. The question shows the whole
+change. When nobody can be asked, as in a scheduled run, these fail. Upstream lets the assistant confirm for the
+user then; this fork does not.
 
 **What is left out.** Sending, invitations and replies to them, the automatic reply, Sieve filters, sharing,
-permanent deletion of mail, file storage and the S3 archive. The tools are a fixed list in
+permanent deletion of mail, new folders (in Stalwart, whoever may create one may also share it), file storage and
+the S3 archive. The tools are a fixed list in
 [`src/tools/policy.rs`](src/tools/policy.rs): no setting widens it, and a tool that upstream adds stays out until
 it is listed there.
 
@@ -23,8 +25,14 @@ it is listed there.
 they are. Applications other than Claude's, and other people, are turned away.
 
 **The mail server has the last word.** The mailbox is read with an app password that Stalwart itself keeps from
-sending. The server checks this when it starts and on each call, and refuses to work with an app password that
-can send mail or use filters or the automatic reply.
+sending. When it starts and on each call, this server asks Stalwart what the app password may do, and refuses to
+work if that is anything beyond the list below. This needs Stalwart; other mail servers cannot be asked.
+
+**What to know in Stalwart.** It empties the trash by itself, by default after 30 days, so mail that Claude moved
+there is gone then unless somebody looks before. It also sends the reminders of events by email when a calendar
+file asks for that. This server leaves such reminders out, but another program that adds the file does not: leave
+`allowExternalRcpts` of its `CalendarAlarm` settings off, as it is by default. Mail moved to a folder that the owner
+shared is seen by those it is shared with.
 
 ### The app password
 
@@ -48,8 +56,9 @@ Over JMAP, signed in as the owner, the request is this one, with every permissio
 |---|---|
 | `JMAP_MCP_PUBLIC_URL` | Address of this server, such as `https://mcp.example.com` |
 | `JMAP_MCP_OWNER` | Email address of the owner |
+| `JMAP_MCP_OWNER_SERVER` | Address of their mail server, such as `https://mail.example.com`. Given here rather than looked up in DNS, because it says who the owner is and gets the app password |
 | `JMAP_MCP_OWNER_APP_PASSWORD_FILE` | File with the app password |
-| `JMAP_MCP_ALLOW_CLAUDE_CODE` | `true` also lets Claude Code sign in. Off by default: its redirect goes to a port of the computer it runs on |
+| `JMAP_MCP_ALLOW_CLAUDE_CODE` | `true` also lets Claude Code sign in. Off by default: its redirect goes to a port of the computer it runs on. Turning it off again ends its access |
 
 `JMAP_MCP_ENABLE_SEND` and the settings of agents stop the server with an error. The static mode and `stdio` still
 work, with the same tools and the same check of the app password.

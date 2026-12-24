@@ -21,12 +21,12 @@ pub const LOCKED: bool = !cfg!(feature = "upstream-tests");
 
 /// Every tool there is. Left out on purpose: send_email, vacation_response, sieve_scripts,
 /// suggest_filters, respond_to_invitation, share_calendar, share_address_book,
-/// calendar_notifications, archive_attachment and the file storage tools.
+/// calendar_notifications, archive_attachment, the file storage tools, and create_folder: to
+/// Stalwart, creating a folder and creating it open to others is one permission.
 const ALLOWED: &[&str] = &[
     "create_contact",
     "create_draft",
     "create_event",
-    "create_folder",
     "delete_contact",
     "delete_emails",
     "delete_event",
@@ -57,13 +57,13 @@ const ALLOWED: &[&str] = &[
 /// `permanent` destroys mail and `invite` sends invitations.
 const DROPPED_ARGS: &[&str] = &["confirm", "invite", "permanent"];
 
-const DELETE_EMAILS: &str = "Move emails to the trash. They can be moved back with move_emails. Permanent deletion is not possible here.";
+const DELETE_EMAILS: &str = "Move emails to the trash. They can be moved back with move_emails until the mail server empties the trash, by default after 30 days. Permanent deletion is not possible here.";
 const CREATE_EVENT: &str = "Add an event to a calendar, for example a flight, hotel stay or appointment found in an email. Give start as YYYY-MM-DD for an all-day event, or a local time YYYY-MM-DDTHH:MM with time_zone (IANA, e.g. Europe/Oslo); for a flight, give end in the arrival's local time with end_time_zone. Without time_zone a local time is floating (same clock time in every zone). An event with the same title and start is not created twice. Invitations cannot be sent from here.";
-const UPDATE_EVENT: &str = "Change an event: only the fields given change. Changing start keeps the duration unless end or duration is given. Use an empty string to clear location, end_location or description, an empty list to clear reminders, and recurrence \"none\" to stop repeating. An event with other participants is changed only after the user confirms, and nobody is told of the change.";
+const UPDATE_EVENT: &str = "Change an event: only the fields given change. Changing start keeps the duration unless end or duration is given. Use an empty string to clear location, end_location or description, an empty list to clear reminders, and recurrence \"none\" to stop repeating. The user confirms first. Other participants are not told of the change.";
 const DELETE_EVENT: &str =
     "Delete calendar events. The user confirms first. Participants are not told.";
 const UPDATE_CONTACT: &str = " The user confirms first.";
-const IMPORT: &str = "Add the calendar (.ics, e.g. a flight, hotel or meeting invitation) and contact (.vcf) attachments of an email to the calendar and address book. New events are added; an event already in the calendar (same UID) is changed or cancelled only after the user confirms, since anyone can write such an attachment. Imported events are private copies: no reply or invitation is sent. When the email has no such attachment, read it with get_email and use create_event or create_contact instead.";
+const IMPORT: &str = "Add the calendar (.ics, e.g. a flight, hotel or meeting invitation) and contact (.vcf) attachments of an email to the calendar and address book. New events are added; an event already in the calendar (same UID) is changed or cancelled only after the user confirms, since anyone can write such an attachment. Reminders in the file are left out: give reminders_minutes instead. Imported events are private copies: no reply or invitation is sent. When the email has no such attachment, read it with get_email and use create_event or create_contact instead.";
 
 pub fn allowed(name: &str) -> bool {
     !LOCKED || ALLOWED.contains(&name)
@@ -95,6 +95,12 @@ pub fn restrict(tools: Vec<Tool>) -> Vec<Tool> {
                 )),
                 _ => None,
             };
+            if matches!(
+                &*t.name,
+                "update_contact" | "update_event" | "import_from_email"
+            ) {
+                t.annotations = t.annotations.map(|a| a.destructive(true));
+            }
             if let Some(d) = own {
                 t.description = Some(d.into());
             }
@@ -138,7 +144,7 @@ it reads .ics/.vcf attachments. When the email has no attachment, read it with g
 Times: give local times (YYYY-MM-DDTHH:MM) with an IANA time_zone such as Europe/Berlin, or a date for all-day events. \
 For flights, give the departure time in the departure zone and the arrival in end_time_zone.
 create_event and create_contact refuse likely duplicates; search first when unsure.
-Changing a contact, changing an event with other participants or one that an email wants to change, and deleting events or contacts \
+Changing or deleting events and contacts, and adding anything to a calendar or address book that other people can read, \
 ask the user first. When nobody can be asked, as in a scheduled run, these calls fail: report what is waiting instead of trying another way.
 In a scheduled run, call whats_new, deal with each item (import_from_email for emails marked importable), \
 then call mark_handled with the token.

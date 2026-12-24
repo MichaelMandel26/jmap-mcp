@@ -549,13 +549,12 @@ pub async fn authorize_submit(
             "This address cannot be used here: the server is for its owner only.",
         );
     }
-    let srv = match app.env.discover(&email).await {
-        Ok(mut s) => {
-            if app.owner.is_some() {
-                owner::identity_only(&mut s.meta);
-            }
-            s
-        }
+    let found = match &app.owner {
+        Some(o) => o.discover(&app.env).await,
+        None => app.env.discover(&email).await,
+    };
+    let srv = match found {
+        Ok(s) => s,
         Err(e) => {
             tracing::info!(%domain, "discovery failed: {e:#}");
             p.email = email;
@@ -581,7 +580,13 @@ pub async fn authorize_submit(
     }
     let callback = format!("{base}/callback");
     let h = match mail_host(&app, &srv.meta, &callback).await {
-        Ok(h) => h,
+        Ok(mut h) => {
+            // A client that the operator declared brings the server's full list of scopes.
+            if app.owner.is_some() {
+                owner::identity_only(&mut h.meta);
+            }
+            h
+        }
         Err(e) => {
             tracing::warn!(issuer = %srv.meta.issuer, "mail server registration failed: {e:#}");
             let msg = if matches!(
@@ -812,8 +817,11 @@ async fn finish_callback(
             }
         };
     if let Some(o) = &app.owner {
-        // The token is dropped here: it only proved who signed in.
-        let Some(id) = identity.filter(|i| i.verified_email.as_deref().is_some_and(|e| o.is(e)))
+        // The token is dropped here: it only proved who signed in. The sign-in itself must have
+        // been for the owner too: one from before the owner was set may be with any mail server.
+        let Some(id) = identity
+            .filter(|_| o.is(&p.email))
+            .filter(|i| i.verified_email.as_deref().is_some_and(|e| o.is(e)))
         else {
             tracing::warn!(issuer = %p.issuer, "somebody other than the owner signed in");
             return redirect_error(
@@ -823,7 +831,10 @@ async fn finish_callback(
                 "this server is for its owner only",
             );
         };
-        return match st.upsert_user(&o.user_issuer(), &id.subject).await {
+        return match st
+            .upsert_user(&o.user_issuer(&p.redirect_uri), &id.subject)
+            .await
+        {
             Ok(user_id) => issue_code(st, base, p, user_id).await,
             Err(e) => Err(e),
         }

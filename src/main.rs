@@ -170,7 +170,7 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
     } else {
         if owner.is_none() && tools::policy::LOCKED {
             bail!(
-                "this server serves one person: set JMAP_MCP_OWNER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"
+                "this server serves one person: set JMAP_MCP_OWNER, JMAP_MCP_OWNER_SERVER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"
             );
         }
         if owner.is_some() && agents.is_some() {
@@ -210,7 +210,9 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
             // Now, so that a wrong app password shows before the first call. A mail server that is
             // down is no reason to stop: the same check runs on every call.
             match b.owner_account(o).await {
-                Ok(_) => tracing::info!("the app password works and cannot send mail"),
+                Ok(_) => tracing::info!(
+                    "the app password works and has no more permissions than it should"
+                ),
                 Err(e) if e.is::<owner::TooPowerful>() => return Err(e),
                 Err(e) => tracing::warn!("the owner's mailbox cannot be opened yet: {e:#}"),
             }

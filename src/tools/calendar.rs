@@ -12,7 +12,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Account, MailServer, Stop, dialog::Dialog, json, read_only, tool};
+use super::{
+    Account, MailServer, Stop,
+    approve::{Place, describe, named},
+    dialog::Dialog,
+    json, read_only, tool,
+};
 use crate::{
     jmap::{self, Client, Request, set_errors, types::GetResponse},
     jscal::{self, Dur, Start},
@@ -244,6 +249,16 @@ pub struct CalendarInfo {
     pub may_write: bool,
     pub color: Option<String>,
     pub description: Option<String>,
+}
+
+impl CalendarInfo {
+    pub fn place(&self) -> Place<'_> {
+        Place {
+            kind: "calendar",
+            name: &self.name,
+            others: self.owner.is_some() || !self.share_with.is_empty(),
+        }
+    }
 }
 
 impl CalContext {
@@ -910,23 +925,6 @@ fn jmap_key(ev: &Value, want: &str) -> String {
         .unwrap_or_else(|| want.to_string())
 }
 
-/// A change in words short enough for a confirmation.
-pub(super) fn describe(patch: &Map<String, Value>) -> String {
-    let mut out = patch
-        .iter()
-        .map(|(k, v)| match v {
-            Value::Null => format!("{k} removed"),
-            Value::String(s) => format!("{k} = {}", s.chars().take(100).collect::<String>()),
-            v => format!(
-                "{k} = {}",
-                v.to_string().chars().take(100).collect::<String>()
-            ),
-        })
-        .collect::<Vec<_>>();
-    out.sort();
-    out.join("; ")
-}
-
 impl MailServer {
     /// Invitations, changes and cancellations go out as messages: like send_email, they need
     /// sending to be enabled and the user's confirmation.
@@ -1256,6 +1254,7 @@ impl MailServer {
                 ev["organizerCalendarAddress"] = me.address().into();
             }
         }
+        d.approve_place(cal.place(), &ev).await?;
         let id = c.create_with(ev, !invited.is_empty()).await?;
         let created = c.event(&id).await?;
         let names: HashMap<String, String> = [(cal.id.clone(), cal.name.clone())].into();
@@ -1414,9 +1413,11 @@ impl MailServer {
         if let Some(s) = &input.show_as {
             patch.insert("freeBusyStatus".into(), show_as(s)?.into());
         }
+        let mut new_calendar = None;
         if let Some(name) = input.calendar.as_deref().filter(|n| !n.trim().is_empty()) {
             let cal = c.calendar(Some(name)).await?;
-            patch.insert("calendarIds".into(), json!({cal.id: true}));
+            patch.insert("calendarIds".into(), json!({cal.id.clone(): true}));
+            new_calendar = Some(cal);
         }
         let me = c.me().await?;
         let mut invited = Vec::new();
@@ -1490,24 +1491,33 @@ impl MailServer {
                 );
             }
         }
-        // Other people's plans hang on it, so the user decides, even though nobody is told.
-        if super::policy::LOCKED
-            && !matches!(
+        // Whichever way an event came in, a mail can ask for it to be changed.
+        if super::policy::LOCKED {
+            let private = matches!(
                 super::sharing::role(&ev, &me),
                 super::sharing::Role::Private
-            )
-        {
-            let title = ev["title"].as_str().unwrap_or_default();
-            d.confirm_or_arg(
-                "confirm_update_event",
-                &format!(
-                    "Change \"{title}\", an event with other participants? They are not told. The change: {}",
-                    describe(&patch)
-                ),
-                input.confirm,
-                "Changing an event with other participants",
-            )
-            .await?;
+            );
+            let mut shown = patch.clone();
+            shown.remove("calendarIds");
+            let mut msg = format!(
+                "Change the event {} ({})?{}\n{}",
+                named(ev["title"].as_str().unwrap_or_default()),
+                jscal::display_local(&old_start.local_string(), old_start.all_day),
+                if private {
+                    ""
+                } else {
+                    " It has other participants. They are not told."
+                },
+                describe(&ev, &shown)
+            );
+            if let Some(cal) = &new_calendar {
+                msg.push_str(&format!("\n- move it to the calendar {}", named(&cal.name)));
+                if cal.place().others {
+                    msg.push_str(", which other people can read");
+                }
+            }
+            d.approve("confirm_update_event", &msg, "Changing an event")
+                .await?;
         }
         c.update_with(&input.id, patch, !notified.is_empty())
             .await?;
@@ -1551,8 +1561,8 @@ impl MailServer {
             .map(|e| {
                 let v = event_view(e, &names, false);
                 format!(
-                    "- \"{}\" {}",
-                    v["title"].as_str().unwrap_or_default(),
+                    "- {} {}",
+                    named(v["title"].as_str().unwrap_or_default()),
                     v["start"].as_str().unwrap_or_default()
                 )
             })

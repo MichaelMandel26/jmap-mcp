@@ -10,7 +10,13 @@ services:
     volumes:
       - jmap-rmcp-data:/data
       # Readable by the container's user (65532), and by nobody else.
-      - ./app-password:/run/secrets/app-password:ro
+      # Leave this out with static credentials.
+      - type: bind
+        source: ./app-password
+        target: /run/secrets/app-password
+        read_only: true
+        bind:
+          create_host_path: false
     expose:
       - "8080"
 

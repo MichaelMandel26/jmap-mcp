@@ -42,3 +42,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: scripts/e2e/run.sh
+
+  # What gets deployed.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t jmap-mcp .
+      - run: docker run --rm jmap-mcp --version

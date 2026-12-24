@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Account, MailServer, Stop,
+    approve::{Place, describe, named},
     calendar::{CalContext, set_error_text},
     dialog::Dialog,
     json, read_only, tool,
@@ -233,6 +234,16 @@ pub struct BookInfo {
     pub name: String,
     pub is_default: bool,
     pub may_write: bool,
+}
+
+impl BookInfo {
+    pub fn place(&self) -> Place<'_> {
+        Place {
+            kind: "address book",
+            name: &self.name,
+            others: self.owner.is_some() || !self.share_with.is_empty(),
+        }
+    }
 }
 
 impl ContactsContext {
@@ -1141,6 +1152,7 @@ impl MailServer {
         {
             card["notes"] = single("n", json!({"@type": "Note", "note": n}));
         }
+        d.approve_place(book.place(), &card).await?;
         let id = c.create(card).await?;
         let created = c.card(&id).await?;
         let names: HashMap<String, String> = [(book.id.clone(), book.name.clone())].into();
@@ -1322,14 +1334,13 @@ impl MailServer {
         }
         if !patch.is_empty() {
             if super::policy::LOCKED {
-                d.confirm_or_arg(
+                d.approve(
                     "confirm_update_contact",
                     &format!(
-                        "Change the contact {}? The change: {}",
-                        card_name(&card),
-                        super::calendar::describe(&patch)
+                        "Change the contact {}?\n{}",
+                        named(&card_name(&card)),
+                        describe(&card, &patch)
                     ),
-                    false,
                     "Changing a contact",
                 )
                 .await?;
@@ -1370,7 +1381,7 @@ impl MailServer {
                     .iter()
                     .filter_map(|e| e["address"].as_str().map(str::to_owned))
                     .collect();
-                format!("- {} {}", card_name(k), emails.join(", "))
+                format!("- {} {}", named(&card_name(k)), named(&emails.join(", ")))
             })
             .collect();
         let msg = format!(
@@ -1468,6 +1479,7 @@ impl MailServer {
         if let Some(y) = date["year"].as_u64() {
             ev["description"] = format!("Born {y}").into();
         }
+        d.approve_place(calendar.place(), &ev).await?;
         let id = cal.create(ev).await?;
         Ok(
             json!({"created": true, "id": id, "calendar": calendar.name, "title": title, "first": first.format("%Y-%m-%d").to_string()}),

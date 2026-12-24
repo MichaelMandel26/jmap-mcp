@@ -4,7 +4,7 @@
 //! On protocol 2026-07-28 a server may not send requests during a tool call: the tool returns an
 //! `InputRequiredResult` and the client retries with the answers (SEP-2322, multi round-trip
 //! requests). The answers collected so far travel in `requestState`, sealed with an HMAC key and
-//! bound to the user and the tool. Older clients get a classic `elicitation/create` request.
+//! bound to the user, the tool and its arguments. Older clients get a classic `elicitation/create` request.
 
 use std::collections::BTreeMap;
 
@@ -231,9 +231,10 @@ impl<'a> Dialog<'a> {
         Ok(())
     }
 
-    /// Asks through elicitation, and fails when the client cannot ask: only the user approves, never
-    /// the assistant with a confirm argument (which upstream accepts). The answer is keyed by a hash of the message, so an approval only covers the exact
-    /// action it showed.
+    /// Asks through elicitation, and fails when the client cannot ask: only the user approves,
+    /// never the assistant with a confirm argument (which upstream accepts). The answer is keyed
+    /// by a hash of the message and bound to the arguments of the call, so an approval only covers
+    /// the exact action it showed.
     pub async fn confirm_or_arg(
         &mut self,
         key: &str,

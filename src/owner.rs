@@ -7,8 +7,8 @@
 use url::Url;
 
 use crate::{
-    jmap::{CAP_SIEVE, CAP_SUBMISSION, CAP_VACATION, Session},
-    mailauth::Meta,
+    jmap::discover,
+    mailauth::{Env, Meta, Server},
 };
 
 /// Where Claude on the web, desktop and phone receives the authorization code.
@@ -21,14 +21,18 @@ const CLAUDE_HOST: &str = "claude.ai";
 pub struct Owner {
     /// In lower case.
     pub email: String,
+    /// The owner's mail server. Set by the operator rather than looked up in DNS, whose answers
+    /// can be forged: this server says who the owner is, and gets the app password.
+    server: Url,
     password: String,
     claude_code: bool,
 }
 
 impl Owner {
-    pub fn new(email: &str, password: String, claude_code: bool) -> Self {
+    pub fn new(email: &str, server: Url, password: String, claude_code: bool) -> Self {
         Self {
             email: email.trim().to_lowercase(),
+            server,
             password,
             claude_code,
         }
@@ -42,10 +46,32 @@ impl Owner {
         self.email == email.trim().to_lowercase()
     }
 
+    pub async fn session_url(&self, env: &Env) -> anyhow::Result<String> {
+        discover::session_url_at(&env.http, &self.server).await
+    }
+
+    /// The server the owner signs in at, which is only asked who they are.
+    pub async fn discover(&self, env: &Env) -> anyhow::Result<Server> {
+        let mut s = env.discover_at(self.session_url(env).await?).await?;
+        identity_only(&mut s.meta);
+        Ok(s)
+    }
+
     /// The issuer the owner's sign-ins are stored under. No URL looks like it, so a sign-in made
-    /// without an owner, or as an earlier one, never opens this mailbox.
-    pub fn user_issuer(&self) -> String {
-        format!("owner:{}", self.email)
+    /// without an owner, or as an earlier one, never opens this mailbox. Claude Code's have their
+    /// own, so that they end when it is no longer allowed.
+    pub fn user_issuer(&self, redirect_uri: &str) -> String {
+        if redirect_uri == CLAUDE_REDIRECT {
+            format!("owner:{}", self.email)
+        } else {
+            format!("owner-claude-code:{}", self.email)
+        }
+    }
+
+    /// Whether sign-ins stored under this issuer open the mailbox.
+    pub fn accepts(&self, issuer: &str) -> bool {
+        issuer == self.user_issuer(CLAUDE_REDIRECT)
+            || self.claude_code && issuer == self.user_issuer(CLAUDE_CODE_REDIRECTS[0])
     }
 
     pub fn redirect_uris(&self) -> Vec<String> {
@@ -73,50 +99,53 @@ pub fn identity_only(m: &mut Meta) {
     m.scopes_supported.retain(|s| s == "openid" || s == "email");
 }
 
+/// What the app password may do, by Stalwart's names. The list the operator creates it from.
+const PERMISSIONS: &str = include_str!("../deploy/app-password-permissions.txt");
+
 /// The app password may do more than it should.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "the app password can {0}: create one without those permissions (see \"The app password\" in the README)"
+    "the app password may do more than it should ({0}): create one with only the permissions in deploy/app-password-permissions.txt (see \"The app password\" in the README)"
 )]
 pub struct TooPowerful(String);
 
-/// Refuses credentials that the mail server lets send mail, or make it send mail later.
-pub fn check_session(s: &Session) -> Result<(), TooPowerful> {
-    let offered = |cap: &str| {
-        s.primary_accounts.contains_key(cap)
-            || s.accounts
-                .values()
-                .any(|a| a.account_capabilities.contains_key(cap))
-    };
-    let too_much: Vec<&str> = [
-        (CAP_SUBMISSION, "send mail"),
-        (CAP_SIEVE, "use mail filters"),
-        (CAP_VACATION, "use the automatic reply"),
-    ]
-    .into_iter()
-    .filter(|(cap, _)| offered(cap))
-    .map(|(_, what)| what)
-    .collect();
-    if too_much.is_empty() {
-        Ok(())
-    } else {
-        Err(TooPowerful(too_much.join(", ")))
+/// Refuses credentials with any permission that is not on the list, whatever it is for.
+pub fn check_permissions(has: &[String]) -> anyhow::Result<()> {
+    // Every app password has some, so an empty answer says nothing about this one.
+    anyhow::ensure!(
+        !has.is_empty(),
+        "the mail server does not say what the app password may do"
+    );
+    let extra: Vec<&str> = has
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !PERMISSIONS.lines().any(|l| l == *p))
+        .collect();
+    if extra.is_empty() {
+        return Ok(());
     }
+    let mut text = extra[..extra.len().min(5)].join(", ");
+    if extra.len() > 5 {
+        text.push_str(&format!(" and {} more", extra.len() - 5));
+    }
+    Err(TooPowerful(text).into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn who_may_sign_in() {
-        let o = Owner::new(" Anna@Example.com ", "p".into(), false);
+        let server = || Url::parse("https://mail.example.com").unwrap();
+        let o = Owner::new(" Anna@Example.com ", server(), "p".into(), false);
         assert!(o.is("anna@example.COM"));
         assert!(!o.is("ben@example.com"));
         assert_eq!(o.redirect_uris(), [CLAUDE_REDIRECT]);
         assert_eq!(
-            Owner::new("a@b.c", "p".into(), true).redirect_uris().len(),
+            Owner::new("a@b.c", server(), "p".into(), true)
+                .redirect_uris()
+                .len(),
             3
         );
         assert!(o.client_allowed("https://claude.ai/oauth/claude-code-client-metadata"));
@@ -133,16 +162,39 @@ mod tests {
     }
 
     #[test]
-    fn credentials_that_can_send_are_refused() {
-        let session = |caps: &[&str]| -> Session {
-            let caps: serde_json::Map<_, _> =
-                caps.iter().map(|c| (c.to_string(), json!({}))).collect();
-            serde_json::from_value(json!({"accounts": {"a": {"accountCapabilities": caps}}}))
-                .unwrap()
+    fn a_sign_in_ends_with_the_setting_it_needed() {
+        let server = || Url::parse("https://mail.example.com").unwrap();
+        let with = Owner::new("a@b.c", server(), "p".into(), true);
+        let without = Owner::new("a@b.c", server(), "p".into(), false);
+        let web = with.user_issuer(CLAUDE_REDIRECT);
+        let code = with.user_issuer("http://localhost:3118/callback");
+        assert!(with.accepts(&web) && with.accepts(&code));
+        assert!(without.accepts(&web) && !without.accepts(&code));
+        assert!(!with.accepts("https://mail.example.com"));
+        let other = Owner::new("x@b.c", server(), "p".into(), true);
+        assert!(!other.accepts(&web) && !other.accepts(&code));
+    }
+
+    #[test]
+    fn only_listed_permissions_pass() {
+        let list = |extra: &[&str]| -> Vec<String> {
+            PERMISSIONS
+                .lines()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect()
         };
-        assert!(check_session(&session(&[crate::jmap::CAP_MAIL])).is_ok());
-        for cap in [CAP_SUBMISSION, CAP_SIEVE, CAP_VACATION] {
-            assert!(check_session(&session(&[crate::jmap::CAP_MAIL, cap])).is_err());
+        assert!(check_permissions(&list(&[])).is_ok());
+        assert!(check_permissions(&[]).is_err());
+        for p in [
+            "emailSend",
+            "jmapEmailSubmissionCreate",
+            "jmapEmailDestroy",
+            "jmapMailboxCreate",
+            "somethingNew",
+        ] {
+            let e = check_permissions(&list(&[p])).unwrap_err();
+            assert!(e.is::<TooPowerful>() && e.to_string().contains(p));
         }
     }
 }

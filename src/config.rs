@@ -163,8 +163,12 @@ pub struct OwnerArgs {
     /// server, which is asked for nothing but that
     #[arg(long, env = "JMAP_MCP_OWNER")]
     pub owner: Option<String>,
-    /// File holding an app password of the owner's mailbox that cannot send mail or change filters
-    /// or the automatic reply. The server refuses to work with one that can
+    /// Address of the owner's mail server, such as https://mail.example.com. The owner signs in
+    /// there, and it gets the app password
+    #[arg(long, env = "JMAP_MCP_OWNER_SERVER")]
+    pub owner_server: Option<String>,
+    /// File holding an app password of the owner's mailbox with no other permissions than those in
+    /// deploy/app-password-permissions.txt. The server refuses to work with one that can do more
     #[arg(long, env = "JMAP_MCP_OWNER_APP_PASSWORD_FILE")]
     pub owner_app_password_file: Option<PathBuf>,
     /// Let Claude Code sign in too. Its redirect goes to a port of the computer it runs on, where
@@ -177,11 +181,22 @@ impl OwnerArgs {
     /// The owner, or None when neither setting is given.
     pub fn config(&self) -> anyhow::Result<Option<crate::owner::Owner>> {
         let email = self.owner.as_deref().unwrap_or_default().trim();
-        let (email, file) = match (email.is_empty(), &self.owner_app_password_file) {
-            (true, None) => return Ok(None),
-            (false, Some(f)) => (email, f),
-            _ => bail!("the owner needs both JMAP_MCP_OWNER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"),
+        let server = self.owner_server.as_deref().unwrap_or_default().trim();
+        let (file, server) = match (
+            email.is_empty(),
+            &self.owner_app_password_file,
+            server.is_empty(),
+        ) {
+            (true, None, true) => return Ok(None),
+            (false, Some(f), false) => (f, server),
+            _ => bail!(
+                "the owner needs all of JMAP_MCP_OWNER, JMAP_MCP_OWNER_SERVER and JMAP_MCP_OWNER_APP_PASSWORD_FILE"
+            ),
         };
+        let server = url::Url::parse(server)
+            .ok()
+            .filter(|u| u.scheme() == "https" && u.has_host() && u.username().is_empty())
+            .context("JMAP_MCP_OWNER_SERVER must be an address such as https://mail.example.com")?;
         crate::jmap::discover::domain(email).context("JMAP_MCP_OWNER")?;
         let password = std::fs::read_to_string(file)
             .with_context(|| format!("reading the app password from {}", file.display()))?
@@ -190,6 +205,7 @@ impl OwnerArgs {
         ensure!(!password.is_empty(), "{} is empty", file.display());
         Ok(Some(crate::owner::Owner::new(
             email,
+            server,
             password,
             self.allow_claude_code,
         )))

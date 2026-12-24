@@ -134,7 +134,12 @@ impl Env {
 
     /// Finds the JMAP session and the authorization server of an email address.
     pub async fn discover(&self, email: &str) -> anyhow::Result<Server> {
-        let session_url = discover::session_url(&self.http, email).await?;
+        self.discover_at(discover::session_url(&self.http, email).await?)
+            .await
+    }
+
+    /// Finds the authorization server of a JMAP session.
+    pub async fn discover_at(&self, session_url: String) -> anyhow::Result<Server> {
         let meta = self.discover_auth_server(&session_url).await?;
         let su = Url::parse(&session_url)?;
         let same = Url::parse(&meta.issuer)
