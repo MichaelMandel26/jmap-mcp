@@ -145,6 +145,27 @@ pub struct Place<'a> {
     pub others: bool,
 }
 
+impl Place<'_> {
+    /// What to ask before `new` goes where other people read it: a mail could have the assistant
+    /// carry the user's mail out that way. None when nobody else reads it.
+    pub fn addition(&self, new: &Value) -> Option<String> {
+        if !super::policy::LOCKED || !self.others {
+            return None;
+        }
+        let mut content = new.as_object().cloned().unwrap_or_default();
+        // The question names the place, and the others are always the same.
+        for k in ["@type", "version", "calendarIds", "addressBookIds"] {
+            content.remove(k);
+        }
+        Some(format!(
+            "Add this to the {} {}? Other people can read it.\n{}",
+            self.kind,
+            named(self.name),
+            describe(&Value::Null, &content)
+        ))
+    }
+}
+
 /// What to add to a question about something that is already in one of `places`, given by id.
 pub fn readers(places: &BTreeSet<String>, item: &Value, property: &str) -> &'static str {
     let read = item[property]
@@ -180,28 +201,19 @@ impl Dialog<'_> {
         self.confirm_or_arg(key, message, confirmed, what).await
     }
 
-    /// Asks before something new goes where other people read it: a mail could have the
-    /// assistant carry the user's mail out that way.
+    /// Asks before something new goes where other people read it.
     pub async fn approve_place(&mut self, place: Place<'_>, new: &Value) -> Result<(), Stop> {
-        if !super::policy::LOCKED || !place.others {
-            return Ok(());
+        match place.addition(new) {
+            Some(msg) => {
+                self.approve(
+                    "confirm_shared",
+                    &msg,
+                    "Writing where other people can read it",
+                )
+                .await
+            }
+            None => Ok(()),
         }
-        let mut content = new.as_object().cloned().unwrap_or_default();
-        // The question names the place, and the others are always the same.
-        for k in ["@type", "version", "calendarIds", "addressBookIds"] {
-            content.remove(k);
-        }
-        self.approve(
-            "confirm_shared",
-            &format!(
-                "Other people can read the {} {}. Add this to it?\n{}",
-                place.kind,
-                named(place.name),
-                describe(&Value::Null, &content)
-            ),
-            "Writing where other people can read it",
-        )
-        .await
     }
 }
 

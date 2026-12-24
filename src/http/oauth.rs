@@ -780,6 +780,25 @@ async fn finish_callback(
     if let Err(e) = mailauth::check_issuer(&h.meta, q.get("iss").map(String::as_str)) {
         return redirect_error(p, base, "access_denied", &e.to_string());
     }
+    // Before the other server hears anything from this one.
+    if let Some(o) = &app.owner {
+        let own = match o.discover(&app.env).await {
+            Ok(s) => s.meta.issuer,
+            Err(e) => {
+                tracing::warn!("the owner's mail server cannot be reached: {e:#}");
+                return redirect_error(p, base, "server_error", "the mail server is unavailable");
+            }
+        };
+        if !o.asked(&p.email, &p.issuer, &own) {
+            tracing::warn!(issuer = %p.issuer, "a sign-in that was not for the owner came back");
+            return redirect_error(
+                p,
+                base,
+                "access_denied",
+                "this server is for its owner only",
+            );
+        }
+    }
     let callback = format!("{base}/callback");
     let tok = match app
         .env
@@ -817,16 +836,8 @@ async fn finish_callback(
             }
         };
     if let Some(o) = &app.owner {
-        let server = match o.discover(&app.env).await {
-            Ok(s) => s.meta.issuer,
-            Err(e) => {
-                tracing::warn!("the owner's mail server cannot be reached: {e:#}");
-                return redirect_error(p, base, "server_error", "the mail server is unavailable");
-            }
-        };
         // The token is dropped here: it only proved who signed in.
-        let Some(id) = identity
-            .filter(|i| o.proven(&p.email, &p.issuer, &server, i.verified_email.as_deref()))
+        let Some(id) = identity.filter(|i| i.verified_email.as_deref().is_some_and(|e| o.is(e)))
         else {
             tracing::warn!(issuer = %p.issuer, "somebody other than the owner signed in");
             return redirect_error(

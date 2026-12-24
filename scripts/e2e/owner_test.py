@@ -358,24 +358,32 @@ def main():
     ok(m.call("import_from_email", {"email_id": mails[1]}))
     for args in ({"email_id": mails[3]}, {"email_id": mails[4], "reminders_minutes": [30]}):
         r = asks("import_from_email", args)
-        assert r.get("resultType") == "input_required" and "An email wants to change" in json.dumps(r["inputRequests"]), r
+        assert r.get("resultType") == "input_required" and "An email wants this" in json.dumps(r["inputRequests"]), r
         seen = ok(asks("import_from_email", args, **accept(r)))["results"]
         got = sorted(x["action"] for x in seen)
-        # Stalwart sorts them by UID. The new one before the change was created in the first round.
-        assert got == ["created", "unchanged", "updated"], (args, got, seen)
+        assert got == ["created", "created", "updated"], (args, got, seen)
     ok(u.call("delete_event", {"ids": [own]}, on_request=answer(True)))
     print("ok: the user's yes and no count")
 
     # An event that repeats, and one without an identifier.
+    def days(title):
+        """How often Stalwart itself has the event in January and February."""
+        r = jmap(base, OWNER, PW, ("CalendarEvent/query", {"accountId": acct, "expandRecurrences": True, "timeZone": "Etc/UTC",
+            "filter": {"after": "2027-01-04T00:00:00", "before": "2027-03-01T00:00:00", "title": title}}))[0]
+        return len(r["ids"])
+    ok(m.call("create_event", {"title": "Yoga", "start": "2027-01-06T08:00", "time_zone": "Etc/UTC", "recurrence": "weekly"}))
+    wait(lambda: 1 / (days("Yoga") == 8), 15)
     weekly = ok(m.call("import_from_email", {"email_id": mails[6]}))["results"][0]["event"]
+    wait(lambda: 1 / (days("Class") == 8), 15)
     assert "weekly" in json.dumps(ok(m.call("get_event", {"id": weekly["id"]}))), weekly
     ok(u.call("update_event", {"id": weekly["id"], "recurrence": "daily"}, on_request=answer(True)))
     now = json.dumps(ok(m.call("get_event", {"id": weekly["id"]})))
     assert "daily" in now and "weekly" not in now, now
+    assert days("Class") == 55, days("Class")
     r = ok(u.call("import_from_email", {"email_id": mails[7]}, on_request=answer(True)))["results"][0]
     assert r["action"] == "updated" and "recurrence" in asked[-1], (r, asked[-1])
     now = json.dumps(ok(m.call("get_event", {"id": weekly["id"]})))
-    assert "daily" not in now and "weekly" not in now, now
+    assert "daily" not in now and "weekly" not in now and days("Class") == 1, now
     refused(u.call("update_event", {"id": weekly["id"], "recurrence": "none"}, on_request=answer(True)), "nothing to change")
     got = [ok(m.call("import_from_email", {"email_id": mails[8]}))["results"][0]["action"] for _ in range(2)]
     assert got == ["created", "unchanged"], got
@@ -404,19 +412,15 @@ def main():
     assert "Other people can read" in asked[-1] and "Secret" in asked[-1] and "calendarIds" not in asked[-1], asked[-1]
     ok(u.call("update_event", {"id": leaked, "description": "more"}, on_request=answer(True)))
     assert "Other people can read" in asked[-1], asked[-1]
-    # Somebody else's calendar. The import runs again after each answer, and adds each event once.
+    # Somebody else's calendar. One question covers the whole email.
     theirs = jmap(base, STRANGER, PW, ("Calendar/get", {"accountId": bob}))[0]["list"][0]["id"]
     r = jmap(base, STRANGER, PW, ("Calendar/set", {"accountId": bob, "update": {theirs: {"name": "Bobs", "shareWith": {acct: {
         "mayReadItems": True, "mayWriteAll": True}}}}}))[0]
     assert theirs in (r.get("updated") or {}), r
     args = {"email_id": mails[9], "calendar": "Bobs"}
     r = asks("import_from_email", args)
-    rounds = 0
-    while r.get("resultType") == "input_required":
-        rounds += 1
-        assert rounds < 4, r
-        r = asks("import_from_email", args, **accept(r))
-    assert rounds == 2 and [x["action"] for x in ok(r)["results"]] == ["unchanged", "created"], (rounds, r)
+    r = ok(asks("import_from_email", args, **accept(r)))["results"]
+    assert [x["action"] for x in r] == ["created", "created"], r
     # A contact is saved once, and a birthday does not go to a calendar that others read.
     r = jmap(base, OWNER, PW, ("Calendar/set", {"accountId": acct, "update": {cal: {"shareWith": {bob: {"mayReadItems": True}}}}}))[0]
     assert cal in (r.get("updated") or {}), r

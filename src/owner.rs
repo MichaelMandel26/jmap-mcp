@@ -69,11 +69,10 @@ impl Owner {
         format!("{kind}:{}:{}", self.email, self.server)
     }
 
-    /// Whether a finished sign-in proves that this is the owner: it was started for them, it went
-    /// to their mail server, and that server confirmed their address. The first two do not follow
-    /// from the last: a sign-in from before the owner was set may be with any mail server.
-    pub fn proven(&self, typed: &str, asked: &str, server: &str, confirmed: Option<&str>) -> bool {
-        self.is(typed) && asked == server && confirmed.is_some_and(|e| self.is(e))
+    /// Whether a sign-in was started for the owner and with their mail server, `own`. One from
+    /// before the owner was set may be with a server that confirms any address.
+    pub fn asked(&self, typed: &str, issuer: &str, own: &str) -> bool {
+        self.is(typed) && issuer == own
     }
 
     /// Whether sign-ins stored under this issuer open the mailbox.
@@ -186,15 +185,13 @@ mod tests {
     }
 
     #[test]
-    fn who_is_the_owner() {
+    fn sign_ins_with_another_server_do_not_count() {
         let server = Url::parse("https://mail.example.com").unwrap();
         let o = Owner::new("a@b.c", server, "p".into(), false);
         let (own, evil) = ("https://mail.example.com", "https://evil.test");
-        assert!(o.proven("a@b.c", own, own, Some("A@b.c")));
-        assert!(!o.proven("a@b.c", evil, own, Some("a@b.c")));
-        assert!(!o.proven("x@evil.test", own, own, Some("a@b.c")));
-        assert!(!o.proven("a@b.c", own, own, Some("x@b.c")));
-        assert!(!o.proven("a@b.c", own, own, None));
+        assert!(o.asked("A@b.c", own, own));
+        assert!(!o.asked("a@b.c", evil, own));
+        assert!(!o.asked("x@evil.test", own, own));
     }
 
     #[test]

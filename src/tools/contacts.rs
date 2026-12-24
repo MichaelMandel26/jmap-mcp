@@ -1,6 +1,9 @@
 //! Address books and contacts (JMAP Contacts RFC 9610, JSContact RFC 9553).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
@@ -509,9 +512,19 @@ impl ContactsContext {
         )))
     }
 
-    /// Contacts having one of these email addresses (case-insensitive). The server's email
+    /// The shown ids of the address books that people other than the user can read.
+    pub async fn read_by_others(&self) -> anyhow::Result<BTreeSet<String>> {
+        let list = self.books().await?;
+        Ok(list
+            .into_iter()
+            .filter(|b| b.place().others)
+            .map(|b| b.id)
+            .collect())
+    }
+
+    /// Contacts of one account having one of these email addresses (case-insensitive). The server's email
     /// filter goes through the full-text index, which servers such as Stalwart update a few
-    /// seconds after a write, so contacts not found that way are looked for by listing them, in one account.
+    /// seconds after a write, so contacts not found that way are looked for by listing them.
     pub async fn with_emails_in(
         &self,
         account: &str,
@@ -1335,13 +1348,7 @@ impl MailServer {
                         "the contact is already like that: nothing to change",
                     ));
                 }
-                let shared = c
-                    .books()
-                    .await?
-                    .into_iter()
-                    .filter(|b| b.place().others)
-                    .map(|b| b.id)
-                    .collect();
+                let shared = c.read_by_others().await?;
                 d.approve(
                     "confirm_update_contact",
                     &format!(
@@ -1382,6 +1389,7 @@ impl MailServer {
         if cards.is_empty() {
             return Err(Stop::msg("none of these contacts exist"));
         }
+        let shared = c.read_by_others().await?;
         let lines: Vec<String> = cards
             .iter()
             .map(|k| {
@@ -1389,15 +1397,15 @@ impl MailServer {
                     .iter()
                     .filter_map(|e| e["address"].as_str().map(str::to_owned))
                     .collect();
-                format!("- {} {}", named(&card_name(k)), named(&emails.join(", ")))
+                format!(
+                    "- {} {}.{}",
+                    named(&card_name(k)),
+                    named(&emails.join(", ")),
+                    readers(&shared, k, "addressBookIds")
+                )
             })
             .collect();
-        let msg = format!(
-            "Delete {} contact(s) from the address book of {}?\n{}",
-            cards.len(),
-            c.acct.email,
-            lines.join("\n")
-        );
+        let msg = format!("Delete {} contact(s)?\n{}", cards.len(), lines.join("\n"));
         d.approve_or_arg(
             "confirm_delete_contact",
             &msg,
@@ -1487,7 +1495,7 @@ impl MailServer {
             "showWithoutTime": true,
             "duration": "P1D",
             "freeBusyStatus": "free",
-            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "yearly"}],
+            "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "yearly"},
         });
         let mut ev = ev;
         if let Some(y) = date["year"].as_u64() {

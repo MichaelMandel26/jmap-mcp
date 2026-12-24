@@ -620,8 +620,9 @@ fn end_zone(ev: &Value) -> Option<String> {
     })
 }
 
-/// How an event repeats. Stalwart names the rule of an imported event `recurrenceRule`, a single
-/// one as in newer drafts of JSCalendar, and keeps `recurrenceRules` as RFC 8984 has it.
+/// How an event repeats. Newer drafts of JSCalendar have a single `recurrenceRule`, the only form
+/// that Stalwart repeats an event by. It keeps the list of RFC 8984, `recurrenceRules`, without
+/// using it, so nothing here writes that.
 fn recurrence_rules(ev: &Value) -> &[Value] {
     match (&ev["recurrenceRules"], &ev["recurrenceRule"]) {
         (Value::Array(l), _) if !l.is_empty() => l,
@@ -847,7 +848,7 @@ fn recurrence(r: &str) -> Result<Value, Stop> {
     match r.trim().to_ascii_lowercase().as_str() {
         "" | "none" => Ok(Value::Null),
         f @ ("daily" | "weekly" | "monthly" | "yearly") => {
-            Ok(json!([{"@type": "RecurrenceRule", "frequency": f}]))
+            Ok(json!({"@type": "RecurrenceRule", "frequency": f}))
         }
         other => Err(Stop::msg(format!(
             "unknown recurrence {other:?}: use daily, weekly, monthly, yearly or none"
@@ -1250,9 +1251,9 @@ impl MailServer {
             ev["useDefaultAlerts"] = false.into();
         }
         if let Some(r) = input.recurrence.as_deref() {
-            let rules = recurrence(r)?;
-            if !rules.is_null() {
-                ev["recurrenceRules"] = rules;
+            let rule = recurrence(r)?;
+            if !rule.is_null() {
+                ev["recurrenceRule"] = rule;
             }
         }
         if let Some(s) = input.show_as.as_deref() {
@@ -1431,9 +1432,9 @@ impl MailServer {
             patch.insert("useDefaultAlerts".into(), false.into());
         }
         if let Some(r) = &input.recurrence {
-            patch.insert("recurrenceRules".into(), recurrence(r)?);
-            if !ev["recurrenceRule"].is_null() {
-                patch.insert("recurrenceRule".into(), Value::Null);
+            patch.insert("recurrenceRule".into(), recurrence(r)?);
+            if !ev["recurrenceRules"].is_null() {
+                patch.insert("recurrenceRules".into(), Value::Null);
             }
         }
         if let Some(s) = &input.show_as {
@@ -1447,8 +1448,11 @@ impl MailServer {
                     "an event cannot be moved to a calendar of another owner",
                 ));
             }
-            patch.insert("calendarIds".into(), json!({cal.id.clone(): true}));
-            new_calendar = Some(cal);
+            let to = json!({cal.id.clone(): true});
+            if ev["calendarIds"] != to {
+                patch.insert("calendarIds".into(), to);
+                new_calendar = Some(cal);
+            }
         }
         let me = c.me().await?;
         let mut invited = Vec::new();
@@ -1593,14 +1597,23 @@ impl MailServer {
             .into_iter()
             .map(|c| (c.id, c.name))
             .collect();
+        let shared = c.read_by_others().await?;
         let lines: Vec<String> = events
             .iter()
             .map(|e| {
                 let v = event_view(e, &names, false);
+                let of: Vec<String> = v["calendars"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(named))
+                    .collect();
                 format!(
-                    "- {} {}",
+                    "- {} {}, calendar {}.{}",
                     named(v["title"].as_str().unwrap_or_default()),
-                    v["start"].as_str().unwrap_or_default()
+                    v["start"].as_str().unwrap_or_default(),
+                    of.join(", "),
+                    readers(&shared, e, "calendarIds")
                 )
             })
             .collect();
@@ -1616,12 +1629,7 @@ impl MailServer {
             }
         }
         let send = !told.is_empty() && self.inner.send_enabled;
-        let mut msg = format!(
-            "Delete {} event(s) from the calendar of {}?\n{}",
-            events.len(),
-            c.acct.email,
-            lines.join("\n")
-        );
+        let mut msg = format!("Delete {} event(s)?\n{}", events.len(), lines.join("\n"));
         if send {
             msg.push_str(&format!(
                 "\n{} will be told that it is cancelled.",
