@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 
 use super::{
     MailServer, Stop,
-    approve::{describe, named, readers},
-    calendar::{CalContext, CalendarInfo, event_view},
-    contacts::{ContactsContext, card_view},
+    approve::{MAX_QUESTION, describe, named, readers},
+    calendar::{CalContext, CalendarInfo, all_occurrences, event_view},
+    contacts::{BookInfo, ContactsContext, card_view},
     dialog::Dialog,
     json, tool,
 };
@@ -272,7 +272,6 @@ impl MailServer {
         // First everything is looked at, then the user is asked once, and only then is anything
         // written: newer clients run the whole call again with the answer.
         let mut steps = Vec::new();
-        let mut seen = HashSet::new();
         let mut calendars = None;
         let mut contacts = None;
         let cal_parts: Vec<&Part> = parts.iter().filter(|p| p.kind == Kind::Calendar).collect();
@@ -298,6 +297,7 @@ impl MailServer {
                 json!({"accountId": cal.id, "blobIds": blobs}),
             );
             let parsed = cal.c().call(r).await?.get::<Value>(&p)?;
+            let mut found = Vec::new();
             for (part, blob) in cal_parts.iter().zip(&blobs) {
                 let events = parsed["parsed"][blob]
                     .as_array()
@@ -309,13 +309,18 @@ impl MailServer {
                 }
                 for (i, mut ev) in events.into_iter().enumerate() {
                     ensure_uid(&mut ev, &part.blob_id, i);
-                    if !seen.insert(ev["uid"].to_string()) {
-                        steps.push(Step::Report(json!({"kind": "event", "action": "skipped", "reason": "this email has the event twice", "title": ev["title"]})));
-                        continue;
-                    }
-                    let reminders = input.reminders_minutes.as_deref();
-                    steps.push(plan_event(&cal, &calendar, ev, reminders, &names, &shared).await?);
+                    found.push(ev);
                 }
+            }
+            let newest = newest(&found);
+            for (i, ev) in found.into_iter().enumerate() {
+                if !newest.contains(&i) {
+                    steps.push(Step::Report(json!({"kind": "event", "action": "skipped",
+                        "reason": "this email has the same event again, in this or a newer version", "title": ev["title"]})));
+                    continue;
+                }
+                let reminders = input.reminders_minutes.as_deref();
+                steps.push(plan_event(&cal, &calendar, ev, reminders, &names, &shared).await?);
             }
             calendars = Some((cal, names));
         }
@@ -335,6 +340,7 @@ impl MailServer {
                 .into_iter()
                 .map(|b| (b.id, b.name))
                 .collect();
+            let mut seen = HashSet::new();
             let blobs = copy_blobs(&con.acct.client, &m.id, &con.id, &card_parts).await?;
             let mut r = Request::new();
             let p = r.invoke(
@@ -352,74 +358,48 @@ impl MailServer {
                     continue;
                 }
                 for (i, mut card) in cards.into_iter().enumerate() {
-                    if let Some(o) = card.as_object_mut() {
-                        o.retain(|k, v| {
-                            !v.is_null()
-                                && !matches!(
-                                    k.as_str(),
-                                    "id" | "addressBookIds" | "vCard" | "blobId"
-                                )
-                        });
-                    }
-                    let emails: Vec<String> = card["emails"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|e| e.values())
-                        .filter_map(|e| e["address"].as_str().map(str::to_owned))
-                        .collect();
                     ensure_uid(&mut card, &part.blob_id, i);
-                    let keys = emails.iter().map(|e| e.trim().to_lowercase());
-                    let mut twice = !seen.insert(card["uid"].to_string());
-                    for k in keys {
-                        twice |= !seen.insert(k);
-                    }
-                    if twice {
-                        steps.push(Step::Report(json!({"kind": "contact", "action": "skipped", "reason": "this email has the contact twice",
-                            "contact": card_view(&card, &names, false)})));
-                        continue;
-                    }
-                    let known = if emails.is_empty() {
-                        let filter = json!({"uid": card["uid"]});
-                        let (ids, _) = con.query_in(&book.account, filter, 5).await?;
-                        con.cards(&ids).await?
-                    } else {
-                        con.with_emails_in(&book.account, &emails).await?
-                    };
-                    if let Some(existing) = known.into_iter().next() {
-                        steps.push(Step::Report(json!({"kind": "contact", "action": "exists",
-                            "reason": "this contact exists; use update_contact to add details",
-                            "contact": card_view(&existing, &names, false)})));
-                        continue;
-                    }
-                    card["addressBookIds"] = json!({book.id.clone(): true});
-                    if card.get("@type").is_none() {
-                        card["@type"] = "Card".into();
-                    }
-                    steps.push(Step::Write {
-                        ask: book.place().addition(&card),
-                        undone: json!({"kind": "contact", "action": "not_created", "contact": card_view(&card, &names, false)}),
-                        write: Write::NewContact(card),
-                    });
+                    steps.push(plan_contact(&con, &book, card, &mut seen, &names).await?);
                 }
             }
             contacts = Some((con, names));
         }
 
-        // One question for the whole email, however much is in it.
-        let questions: Vec<&str> = steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Write { ask, .. } => ask.as_deref(),
-                Step::Report(_) => None,
-            })
-            .collect();
-        let refused = if questions.is_empty() {
+        // One question, with as much as fits. What does not is asked when the import is repeated.
+        let mut msg = String::from("An email wants this. Allow it?");
+        let mut asking = false;
+        let mut others = 0;
+        for step in &mut steps {
+            let Step::Write { ask, undone, .. } = step else {
+                continue;
+            };
+            let Some(part) = ask else {
+                others += 1;
+                continue;
+            };
+            let room = MAX_QUESTION - OTHERS_ROOM - msg.chars().count();
+            if part.chars().count() + 2 <= room {
+                msg.push_str("\n\n");
+                msg.push_str(part);
+                asking = true;
+            } else {
+                undone["reason"] = if asking {
+                    "there was no room for this in the question: import the email again to ask the user about it"
+                } else {
+                    "this is too long to show the user, who has to approve it"
+                }
+                .into();
+                *step = Step::Report(undone.take());
+            }
+        }
+        let refused = if !asking {
             None
         } else {
-            let msg = format!(
-                "An email wants this. Allow it?\n\n{}",
-                questions.join("\n\n")
-            );
+            if others > 0 {
+                msg.push_str(&format!(
+                    "\n\nWhatever you answer, {others} new entries from this email are added where only you can read them."
+                ));
+            }
             match d
                 .approve("confirm_import", &msg, "This part of the import")
                 .await
@@ -456,6 +436,24 @@ impl MailServer {
     }
 }
 
+/// Left free in a question for the line about what happens without it.
+const OTHERS_ROOM: usize = 200;
+
+/// Which of these events to use when some have the same UID, by position: the highest version, and
+/// of equal ones a cancellation, then the last.
+fn newest(events: &[Value]) -> HashSet<usize> {
+    let mut best: HashMap<&str, (u64, bool, usize)> = HashMap::new();
+    for (i, ev) in events.iter().enumerate() {
+        let cancelled = is_cancelled(ev, ev["method"].as_str());
+        let version = (ev["sequence"].as_u64().unwrap_or(0), cancelled, i);
+        let b = best
+            .entry(ev["uid"].as_str().unwrap_or_default())
+            .or_insert(version);
+        *b = version.max(*b);
+    }
+    best.into_values().map(|(_, _, i)| i).collect()
+}
+
 /// What to do with one item of a file.
 enum Step {
     /// Nothing but tell.
@@ -482,7 +480,7 @@ enum Write {
 type Names = HashMap<String, String>;
 
 impl Write {
-    /// Writes it, and returns what to tell.
+    /// Writes it, and returns what to tell. An error means that it was not written.
     async fn run(
         self,
         calendars: Option<&(CalContext, Names)>,
@@ -494,7 +492,7 @@ impl Write {
                 let (cal, names) = calendars()?;
                 let id = cal.create(ev).await?;
                 Ok(
-                    json!({"kind": "event", "action": "created", "event": event_view(&cal.event(&id).await?, names, false)}),
+                    json!({"kind": "event", "action": "created", "event": show_event(cal, &id, names).await}),
                 )
             }
             Write::ChangeEvent {
@@ -505,7 +503,7 @@ impl Write {
                 let (cal, names) = calendars()?;
                 let changed: Vec<String> = patch.keys().cloned().collect();
                 cal.update(&id, patch).await?;
-                let event = event_view(&cal.event(&id).await?, names, false);
+                let event = show_event(cal, &id, names).await;
                 Ok(if cancelled {
                     json!({"kind": "event", "action": "cancelled",
                         "note": "the event is kept, marked cancelled; delete it with delete_event if the user wants",
@@ -517,12 +515,81 @@ impl Write {
             Write::NewContact(card) => {
                 let (con, names) = contacts.ok_or_else(|| Stop::msg("no address book"))?;
                 let id = con.create(card).await?;
-                Ok(
-                    json!({"kind": "contact", "action": "created", "contact": card_view(&con.card(&id).await?, names, false)}),
-                )
+                let contact = match con.card(&id).await {
+                    Ok(c) => card_view(&c, names, false),
+                    Err(e) => unread(&id, &e),
+                };
+                Ok(json!({"kind": "contact", "action": "created", "contact": contact}))
             }
         }
     }
+}
+
+/// An event that was just written, as the server has it.
+async fn show_event(cal: &CalContext, id: &str, names: &Names) -> Value {
+    match cal.event(id).await {
+        Ok(ev) => event_view(&ev, names, false),
+        Err(e) => unread(id, &e),
+    }
+}
+
+/// Something that was written but could not be read again.
+fn unread(id: &str, e: &Stop) -> Value {
+    json!({"id": id, "note": format!("saved, but reading it again failed: {}", e.text())})
+}
+
+/// What a contact in a file means for the address book. `seen` holds what identifies the contacts
+/// of this email so far.
+async fn plan_contact(
+    con: &ContactsContext,
+    book: &BookInfo,
+    mut card: Value,
+    seen: &mut HashSet<String>,
+    names: &Names,
+) -> Result<Step, Stop> {
+    if let Some(o) = card.as_object_mut() {
+        o.retain(|k, v| {
+            !v.is_null() && !matches!(k.as_str(), "id" | "addressBookIds" | "vCard" | "blobId")
+        });
+    }
+    let emails: Vec<String> = card["emails"]
+        .as_object()
+        .into_iter()
+        .flat_map(|e| e.values())
+        .filter_map(|e| e["address"].as_str().map(str::to_owned))
+        .collect();
+    // A contact may have the same address twice, for home and work.
+    let mut own: HashSet<String> = emails.iter().map(|e| e.trim().to_lowercase()).collect();
+    own.insert(format!("uid:{}", card["uid"]));
+    let twice = !seen.is_disjoint(&own);
+    seen.extend(own);
+    if twice {
+        return Ok(Step::Report(
+            json!({"kind": "contact", "action": "skipped", "reason": "this email has the contact twice",
+            "contact": card_view(&card, names, false)}),
+        ));
+    }
+    let known = if emails.is_empty() {
+        let filter = json!({"uid": card["uid"]});
+        let (ids, _) = con.query_in(&book.account, filter, 5).await?;
+        con.cards(&ids).await?
+    } else {
+        con.with_emails_in(&book.account, &emails).await?
+    };
+    if let Some(existing) = known.into_iter().next() {
+        return Ok(Step::Report(json!({"kind": "contact", "action": "exists",
+            "reason": "this contact exists; use update_contact to add details",
+            "contact": card_view(&existing, names, false)})));
+    }
+    card["addressBookIds"] = json!({book.id.clone(): true});
+    if card.get("@type").is_none() {
+        card["@type"] = "Card".into();
+    }
+    Ok(Step::Write {
+        ask: book.place().addition(&card),
+        undone: json!({"kind": "contact", "action": "not_created", "contact": card_view(&card, names, false)}),
+        write: Write::NewContact(card),
+    })
 }
 
 /// Makes blobs of the mail account readable in another account (Blob/copy), when they differ.
@@ -578,9 +645,10 @@ fn change_event(
     let view = event_view(old, names, false);
     let ask = super::policy::LOCKED.then(|| {
         format!(
-            "Change the event {} ({})?{}\n{}",
+            "Change the event {} ({}{})?{}\n{}",
             named(view["title"].as_str().unwrap_or_default()),
             view["start"].as_str().unwrap_or_default(),
+            all_occurrences(old),
             readers(shared, old, "calendarIds"),
             describe(old, &patch)
         )
@@ -714,6 +782,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("b2", Kind::Calendar), ("b3", Kind::Contact)]
         );
+    }
+
+    #[test]
+    fn the_newest_version_counts() {
+        let ev = |uid: &str, sequence: u64, method: &str| json!({"uid": uid, "sequence": sequence, "method": method});
+        let events = [
+            ev("a", 2, "request"),
+            ev("a", 1, "request"),
+            ev("b", 0, "cancel"),
+            ev("b", 0, "request"),
+            ev("c", 0, "request"),
+        ];
+        assert_eq!(newest(&events), HashSet::from([0, 2, 4]));
     }
 
     #[test]

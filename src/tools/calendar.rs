@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Account, MailServer, Stop,
-    approve::{Place, describe, named, readers},
+    approve::{Place, describe, named, quoted, readers},
     dialog::Dialog,
     json, read_only, tool,
 };
@@ -624,9 +624,9 @@ fn end_zone(ev: &Value) -> Option<String> {
 /// that Stalwart repeats an event by. It keeps the list of RFC 8984, `recurrenceRules`, without
 /// using it, so nothing here writes that.
 fn recurrence_rules(ev: &Value) -> &[Value] {
-    match (&ev["recurrenceRules"], &ev["recurrenceRule"]) {
-        (Value::Array(l), _) if !l.is_empty() => l,
-        (_, r @ Value::Object(_)) => std::slice::from_ref(r),
+    match (&ev["recurrenceRule"], &ev["recurrenceRules"]) {
+        (r @ Value::Object(_), _) => std::slice::from_ref(r),
+        (_, Value::Array(l)) => l,
         _ => &[],
     }
 }
@@ -650,6 +650,13 @@ fn recurrence_text(ev: &Value) -> Option<String> {
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// For a question about an event: that it covers all of a series, not only the date shown.
+pub(super) fn all_occurrences(ev: &Value) -> String {
+    recurrence_text(ev)
+        .map(|r| format!(", all occurrences: {}", quoted(&r)))
+        .unwrap_or_default()
 }
 
 fn reminders(ev: &Value) -> Vec<i64> {
@@ -1541,9 +1548,10 @@ impl MailServer {
                 ));
             }
             let mut msg = format!(
-                "Change the event {} ({})?{}{}\n{changes}",
+                "Change the event {} ({}{})?{}{}\n{changes}",
                 named(ev["title"].as_str().unwrap_or_default()),
                 jscal::display_local(&old_start.local_string(), old_start.all_day),
+                all_occurrences(&ev),
                 if private {
                     ""
                 } else {
@@ -1609,9 +1617,10 @@ impl MailServer {
                     .filter_map(|n| n.as_str().map(named))
                     .collect();
                 format!(
-                    "- {} {}, calendar {}.{}",
+                    "- {} {}{}, calendar {}.{}",
                     named(v["title"].as_str().unwrap_or_default()),
                     v["start"].as_str().unwrap_or_default(),
+                    all_occurrences(e),
                     of.join(", "),
                     readers(&shared, e, "calendarIds")
                 )

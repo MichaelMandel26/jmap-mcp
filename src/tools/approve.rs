@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use super::{Stop, dialog::Dialog};
 
 /// The longest question, in characters.
-const MAX_QUESTION: usize = 10_000;
+pub const MAX_QUESTION: usize = 10_000;
 /// How much of a title is enough to recognize what it names.
 const MAX_NAME: usize = 100;
 

@@ -116,13 +116,17 @@ def ics(*events):
     return "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//t//t//EN", "METHOD:REQUEST", *[l for e in events for l in e], "END:VCALENDAR", ""])
 
 
+def vcf(*cards):
+    return "\r\n".join([l for c in cards for l in ("BEGIN:VCARD", "VERSION:4.0", *c, "END:VCARD")] + [""])
+
+
 def deliver(base, acct, mails):
     inbox = next(m["id"] for m in jmap(base, OWNER, PW, ("Mailbox/get", {"accountId": acct}))[0]["list"] if m["role"] == "inbox")
     emails = {}
     for i, (subject, body, cal) in enumerate(mails):
         head = f"From: Carol <carol@example.org>\r\nTo: {OWNER}\r\nSubject: {subject}\r\nMessage-ID: <m{i}@example.org>\r\nMIME-Version: 1.0\r\n"
-        msg = head + (f"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{body}\r\n--b\r\nContent-Type: text/calendar; method=REQUEST; name=i.ics\r\n"
-                      f"Content-Disposition: attachment; filename=i.ics\r\n\r\n{cal}--b--\r\n" if cal else f"Content-Type: text/plain\r\n\r\n{body}\r\n")
+        msg = head + (f"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{body}\r\n--b\r\nContent-Type: {'text/vcard' if 'VCARD' in cal else 'text/calendar; method=REQUEST'}; name=i\r\n"
+                      f"Content-Disposition: attachment; filename=i\r\n\r\n{cal}--b--\r\n" if cal else f"Content-Type: text/plain\r\n\r\n{body}\r\n")
         blob = req(f"{base}/jmap/upload/{acct}/", OWNER, PW, raw=msg.encode(), ctype="message/rfc822")["blobId"]
         emails[str(i)] = {"blobId": blob, "mailboxIds": {inbox: True}}
     r = jmap(base, OWNER, PW, ("Email/import", {"accountId": acct, "emails": emails}))[0]
@@ -223,7 +227,9 @@ def main():
         ("Weekly", "Repeats", ics(vevent("Class", "20270105T100000Z", "RRULE:FREQ=WEEKLY", uid="class@example.org"))),
         ("No longer", "Repeats", ics(vevent("Class", "20270105T100000Z", "SEQUENCE:2", uid="class@example.org"))),
         ("Nameless", "No UID", ics(vevent("Nameless", "20270501T100000Z", uid=None))),
-        ("For Bob", "Two new", ics(vevent("Bob 1", "20270601T100000Z", uid="bob-1"), vevent("Bob 2", "20270602T100000Z", uid="bob-2")))])
+        ("For Bob", "Two new", ics(vevent("Bob 1", "20270601T100000Z", uid="bob-1"), vevent("Bob 2", "20270602T100000Z", uid="bob-2"))),
+        ("Card", "One with an address twice, one without any", vcf(["FN:Dan", "EMAIL;TYPE=home:dan@x.test", "EMAIL;TYPE=work:Dan@x.test"], ["FN:Dora"])),
+        ("Long", "Two long changes", ics(vevent("Trip", "20270112T100000Z", "SEQUENCE:9|DESCRIPTION:" + "a" * 6000), vevent("Second", "20270203T100000Z", "SEQUENCE:9|DESCRIPTION:" + "b" * 6000, uid="trip-0@example.org")))])
 
     # An app password with any permission too many stops the server at once.
     for name, f in (("full", full), ("smtp", app_password(base, "smtp", SAFE + ["emailSend"])[0])):
@@ -384,9 +390,17 @@ def main():
     assert r["action"] == "updated" and "recurrence" in asked[-1], (r, asked[-1])
     now = json.dumps(ok(m.call("get_event", {"id": weekly["id"]})))
     assert "daily" not in now and "weekly" not in now and days("Class") == 1, now
+    assert "all occurrences" in asked[-1], asked[-1]
     refused(u.call("update_event", {"id": weekly["id"], "recurrence": "none"}, on_request=answer(True)), "nothing to change")
     got = [ok(m.call("import_from_email", {"email_id": mails[8]}))["results"][0]["action"] for _ in range(2)]
     assert got == ["created", "unchanged"], got
+    for want in (["created", "created"], ["exists", "exists"]):
+        got = [x["action"] for x in ok(m.call("import_from_email", {"email_id": mails[10]}))["results"]]
+        assert got == want, got
+    # What does not fit in one question waits for the next.
+    for want in (["not_changed", "updated"], ["unchanged", "updated"]):
+        got = sorted(x["action"] for x in ok(u.call("import_from_email", {"email_id": mails[11]}, on_request=answer(True)))["results"])
+        assert got == want, got
     print("ok: repetition is shown and changed, and an import can be repeated")
 
     # An event with other people, made elsewhere.
