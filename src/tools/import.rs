@@ -19,7 +19,9 @@ use super::{
     calendar::{CalContext, CalendarInfo, all_occurrences, event_view},
     contacts::{BookInfo, ContactsContext, card_view},
     dialog::Dialog,
-    json, tool,
+    json,
+    tasks::is_task,
+    tool,
 };
 use crate::jmap::{self, Request, types::GetResponse};
 
@@ -166,6 +168,7 @@ fn dropped(key: &str) -> bool {
 
 /// Properties cleared on an update when the new version no longer has them.
 const RESET: &[&str] = &[
+    "due",
     "description",
     "locations",
     "virtualLocations",
@@ -664,9 +667,13 @@ fn change_event(
     let view = event_view(old, names, false);
     let ask = super::policy::LOCKED.then(|| {
         format!(
-            "Change the event {} ({}{})?{}\n{}",
+            "Change the {} {} ({}{})?{}\n{}",
+            if is_task(old) { "task" } else { "event" },
             named(view["title"].as_str().unwrap_or_default()),
-            view["start"].as_str().unwrap_or_default(),
+            view["start"]
+                .as_str()
+                .or(view["due"].as_str())
+                .unwrap_or("no date"),
             all_occurrences(old),
             readers(shared, old, "calendarIds"),
             describe(old, &patch)
@@ -728,6 +735,12 @@ async fn plan_event(
             write: Write::NewEvent(ev),
         });
     };
+    if is_task(&old) != is_task(&ev) {
+        return Ok(Step::Report(
+            json!({"kind": "event", "action": "skipped", "reason": "something else in the calendar has the identifier of this one",
+            "title": ev["title"], "event": event_view(&old, names, false)}),
+        ));
+    }
     let (old_seq, new_seq) = (
         old["sequence"].as_u64().unwrap_or(0),
         ev["sequence"].as_u64().unwrap_or(0),

@@ -19,7 +19,7 @@ use super::{
     Account, MailServer, Stop,
     approve::{Place, describe, named, quoted, readers},
     dialog::Dialog,
-    json, read_only, tool,
+    json, read_only, tasks, tool,
 };
 use crate::{
     jmap::{self, Client, Request, set_errors, types::GetResponse},
@@ -37,7 +37,7 @@ pub fn tools() -> Vec<Tool> {
         tool::<SearchEventsInput>(
             "search_events",
             format!(
-                "Find calendar events in a time range (default: the next 30 days) and/or by text. Recurring events are listed once, with their recurrence. Text search can miss events changed in the last few seconds; time-range search does not.{}",
+                "Find calendar events in a time range (default: the next 30 days) and/or by text. Recurring events are listed once, with their recurrence. Tasks due in the range are listed too, with type task. Text search can miss events changed in the last few seconds; time-range search does not.{}",
                 super::UNTRUSTED_CAL
             ),
             read_only("Search events"),
@@ -305,7 +305,7 @@ impl CalContext {
     }
 
     /// Rewrites an event of an account to shown ids (its id and calendar ids).
-    fn show_event(&self, account: &str, mut ev: Value) -> Value {
+    pub fn show_event(&self, account: &str, mut ev: Value) -> Value {
         if account == self.id {
             return ev;
         }
@@ -454,12 +454,18 @@ impl CalContext {
             }
         }
         let mut r = Request::new();
-        let calls: Vec<(String, String)> = by_account
+        let calls: Vec<(String, String, String)> = by_account
             .iter()
             .map(|(a, ids)| {
                 (
                     a.clone(),
                     r.invoke("CalendarEvent/get", json!({"accountId": a, "ids": ids})),
+                    // Left out unless named: what Stalwart could not translate, such as the rule of
+                    // a repeating task without a start.
+                    r.invoke(
+                        "CalendarEvent/get",
+                        json!({"accountId": a, "ids": ids, "properties": ["id", "iCalendar"]}),
+                    ),
                 )
             })
             .collect();
@@ -468,8 +474,14 @@ impl CalContext {
         }
         let resp = self.c().call(r).await?;
         let mut out = Vec::new();
-        for (a, g) in calls {
-            for ev in resp.get::<GetResponse<Value>>(&g)?.list {
+        for (a, g, rest) in calls {
+            let rest = resp.get::<GetResponse<Value>>(&rest)?.list;
+            for mut ev in resp.get::<GetResponse<Value>>(&g)?.list {
+                if let Some(r) = rest.iter().find(|r| r["id"] == ev["id"])
+                    && !r["iCalendar"].is_null()
+                {
+                    ev["iCalendar"] = r["iCalendar"].clone();
+                }
                 out.push(self.show_event(&a, ev));
             }
         }
@@ -631,7 +643,7 @@ fn recurrence_rules(ev: &Value) -> &[Value] {
     }
 }
 
-fn recurrence_text(ev: &Value) -> Option<String> {
+pub(super) fn recurrence_text(ev: &Value) -> Option<String> {
     let rules = recurrence_rules(ev);
     let parts: Vec<String> = rules
         .iter()
@@ -649,7 +661,28 @@ fn recurrence_text(ev: &Value) -> Option<String> {
             s
         })
         .collect();
-    (!parts.is_empty()).then(|| parts.join("; "))
+    if parts.is_empty() {
+        return untranslated_recurrence(ev);
+    }
+    Some(parts.join("; "))
+}
+
+/// The repetition of a task without a start. Stalwart gives it only as the iCalendar text it was.
+fn untranslated_recurrence(ev: &Value) -> Option<String> {
+    ev["iCalendar"]["properties"]
+        .as_array()?
+        .iter()
+        .find_map(|p| {
+            let value = p[3].as_str().unwrap_or_default();
+            match p[0].as_str()?.to_ascii_lowercase().as_str() {
+                "rrule" => Some(match value.strip_prefix("FREQ=") {
+                    Some(f) if !f.contains(';') => f.to_lowercase(),
+                    _ => value.to_owned(),
+                }),
+                "rdate" => Some("on several dates".into()),
+                _ => None,
+            }
+        })
 }
 
 /// For a question about an event: that it covers all of a series, not only the date shown.
@@ -688,6 +721,9 @@ fn reminders(ev: &Value) -> Vec<i64> {
 
 /// A compact view of an event for the assistant.
 pub fn event_view(ev: &Value, cals: &HashMap<String, String>, full: bool) -> Value {
+    if tasks::is_task(ev) {
+        return tasks::task_view(ev, cals, full);
+    }
     let mut v = json!({"id": ev["id"], "title": ev["title"].as_str().unwrap_or("(no title)")});
     let start = event_start(ev);
     if let Some(s) = &start {
@@ -1093,7 +1129,7 @@ impl MailServer {
             .collect();
         if let Some(name) = input.calendar.as_deref().filter(|n| !n.trim().is_empty()) {
             let cal = c.calendar(Some(name)).await?;
-            filter.insert("inCalendars".into(), json!([cal.raw_id]));
+            filter.insert("inCalendar".into(), json!(cal.raw_id));
             accounts = vec![cal.account.clone()];
         }
         let mut ids = Vec::new();
@@ -1124,7 +1160,8 @@ impl MailServer {
         if accounts.len() > 1 {
             // Several accounts: merge by start.
             found.sort_by_key(|e| {
-                event_start(e).map(|s| {
+                let when = event_start(e).or_else(|| tasks::due(e));
+                when.map(|s| {
                     s.utc()
                         .unwrap_or_else(|| chrono::TimeZone::from_utc_datetime(&Utc, &s.local))
                 })
@@ -1314,6 +1351,11 @@ impl MailServer {
     ) -> Result<CallToolResult, Stop> {
         let c = self.cal(d, input.account.as_deref()).await?;
         let ev = c.event(&input.id).await?;
+        if tasks::is_task(&ev) {
+            return Err(Stop::msg(
+                "this is a task: use update_task or complete_task",
+            ));
+        }
         let mut patch = Map::new();
         if let Some(t) = &input.title {
             if t.trim().is_empty() {
@@ -1622,10 +1664,12 @@ impl MailServer {
                     .flatten()
                     .filter_map(|n| n.as_str().map(named))
                     .collect();
+                let when = v["start"].as_str().or(v["due"].as_str());
                 format!(
-                    "- {} {}{}, calendar {}.{}",
+                    "- {}{} {}{}, calendar {}.{}",
+                    if tasks::is_task(e) { "task " } else { "" },
                     named(v["title"].as_str().unwrap_or_default()),
-                    v["start"].as_str().unwrap_or_default(),
+                    when.unwrap_or_default(),
                     all_occurrences(e),
                     of.join(", "),
                     readers(&shared, e, "calendarIds")
@@ -1644,7 +1688,11 @@ impl MailServer {
             }
         }
         let send = !told.is_empty() && self.inner.send_enabled;
-        let mut msg = format!("Delete {} event(s)?\n{}", events.len(), lines.join("\n"));
+        let mut msg = format!(
+            "Delete {} event(s) or task(s)?\n{}",
+            events.len(),
+            lines.join("\n")
+        );
         if send {
             msg.push_str(&format!(
                 "\n{} will be told that it is cancelled.",
@@ -1797,5 +1845,18 @@ mod tests {
         );
         assert!(duration_of(&s, Some("2026-12-22T09:00"), None, None).is_err());
         assert!(duration_of(&s, None, Some("-PT1H"), None).is_err());
+    }
+
+    #[test]
+    fn a_repetition_the_server_did_not_translate_shows() {
+        let with = |name: &str, value: &str| json!({"iCalendar": {"name": "vtodo", "properties": [["x-a", {}, "unknown", "b"], [name, {}, "unknown", value]]}});
+        let text = |ev| recurrence_text(&ev);
+        assert_eq!(text(with("rrule", "FREQ=WEEKLY")).unwrap(), "weekly");
+        assert_eq!(
+            text(with("rrule", "FREQ=DAILY;COUNT=3")).unwrap(),
+            "FREQ=DAILY;COUNT=3"
+        );
+        assert!(!all_occurrences(&with("rdate", "20270101")).is_empty());
+        assert_eq!(text(with("x-b", "c")), None);
     }
 }
