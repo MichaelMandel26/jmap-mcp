@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{
     MailServer, Stop,
     approve::{describe, named, readers},
-    calendar::CalContext,
+    calendar::{CalContext, all_occurrences, recurrence_text},
     dialog::Dialog,
     json, read_only, tool,
 };
@@ -156,13 +156,36 @@ fn is_done(task: &Value) -> bool {
     )
 }
 
-fn due(task: &Value) -> Option<Start> {
-    Some(Start {
-        local: chrono::NaiveDateTime::parse_from_str(task["due"].as_str()?, "%Y-%m-%dT%H:%M:%S")
-            .ok()?,
+/// A time of a task. All of its times share one zone, and are either all days or all times.
+fn time(task: &Value, local: chrono::NaiveDateTime) -> Start {
+    Start {
+        local,
         time_zone: task["timeZone"].as_str().map(str::to_owned),
         all_day: task["showWithoutTime"].as_bool() == Some(true),
-    })
+    }
+}
+
+fn local(task: &Value, property: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(task[property].as_str()?, "%Y-%m-%dT%H:%M:%S").ok()
+}
+
+pub fn due(task: &Value) -> Option<Start> {
+    if let Some(l) = local(task, "due") {
+        return Some(time(task, l));
+    }
+    // Some programs give the start and how long it takes.
+    let start = time(task, local(task, "start")?);
+    let takes = jscal::parse_duration(task["duration"].as_str()?)?;
+    let end = jscal::end_local(&start, takes, None);
+    Some(time(task, end))
+}
+
+/// Whether two due dates mean the same, also when given in different zones.
+fn same_due(a: Option<&Start>, b: Option<&Start>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b || (a.utc().is_some() && a.utc() == b.utc()),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// The moment from which a task is late, with times that name no zone read in `zone`. A task due
@@ -213,6 +236,12 @@ pub fn task_view(task: &Value, cals: &HashMap<String, String>, full: bool) -> Va
             v["time_zone"] = z.into();
         }
     }
+    if let Some(l) = local(task, "start") {
+        v["start"] = jscal::display_local(&jscal::local_string(&l), time(task, l).all_day).into();
+    }
+    if let Some(r) = recurrence_text(task) {
+        v["recurrence"] = r.into();
+    }
     if let Some(p) = task["priority"].as_u64().and_then(priority_name) {
         v["priority"] = p.into();
     }
@@ -244,15 +273,52 @@ pub fn task_view(task: &Value, cals: &HashMap<String, String>, full: bool) -> Va
     v
 }
 
-/// Sets when a task is due. Without a value it is due at no time.
-fn set_due(entry: &mut Map<String, Value>, due: Option<&Start>) {
-    let zone = due.and_then(|d| d.time_zone.clone());
-    entry.insert("due".into(), due.map(Start::local_string).into());
-    entry.insert("timeZone".into(), zone.into());
-    entry.insert(
-        "showWithoutTime".into(),
-        due.is_some_and(|d| d.all_day).into(),
-    );
+/// Sets when a new task is due.
+fn set_due(entry: &mut Map<String, Value>, due: &Start) {
+    entry.insert("due".into(), due.local_string().into());
+    if let Some(z) = &due.time_zone {
+        entry.insert("timeZone".into(), z.clone().into());
+    }
+    if due.all_day {
+        entry.insert("showWithoutTime".into(), true.into());
+    }
+}
+
+/// Changes when a task is due, or removes it. A task with a start keeps the start as it is: both
+/// share the zone, and are either both days or both times.
+fn change_due(old: &Value, patch: &mut Map<String, Value>, due: Option<Start>) -> Result<(), Stop> {
+    // A task has a due date or a duration, not both.
+    if !old["duration"].is_null() {
+        patch.insert("duration".into(), Value::Null);
+    }
+    let Some(start) = local(old, "start").map(|l| time(old, l)) else {
+        let zone = due.as_ref().and_then(|d| d.time_zone.clone());
+        let day = due.as_ref().is_some_and(|d| d.all_day);
+        patch.insert("due".into(), due.map(|d| d.local_string()).into());
+        patch.insert("timeZone".into(), zone.into());
+        patch.insert("showWithoutTime".into(), day.into());
+        return Ok(());
+    };
+    let Some(due) = due else {
+        patch.insert("due".into(), Value::Null);
+        return Ok(());
+    };
+    if due.all_day != start.all_day {
+        return Err(Stop::msg(if start.all_day {
+            "this task starts on a day without a time: give due as YYYY-MM-DD"
+        } else {
+            "this task starts at a time: give due with a time, as YYYY-MM-DDTHH:MM"
+        }));
+    }
+    let local = match (due.utc(), start.time_zone.as_deref()) {
+        (Some(utc), Some(z)) if !due.all_day => utc.with_timezone(&jscal::tz(z)?).naive_local(),
+        _ => due.local,
+    };
+    if local < start.local {
+        return Err(Stop::msg("due is before the start of the task"));
+    }
+    patch.insert("due".into(), jscal::local_string(&local).into());
+    Ok(())
 }
 
 fn parse_due(s: &str, zone: Option<&str>) -> Result<Start, Stop> {
@@ -279,7 +345,7 @@ async fn tasks_in(
     calendar: Option<&str>,
 ) -> anyhow::Result<(Vec<Value>, bool)> {
     let filter = match calendar {
-        Some(id) => json!({"inCalendars": [id]}),
+        Some(id) => json!({"inCalendar": id}),
         None => json!({}),
     };
     let mut out = Vec::new();
@@ -299,8 +365,8 @@ async fn tasks_in(
         let mut r = Request::new();
         let g = r.invoke(
             "CalendarEvent/get",
-            json!({"accountId": account, "ids": ids, "properties": ["id", "@type", "title", "description", "due", "timeZone",
-                "showWithoutTime", "progress", "priority", "calendarIds"]}),
+            json!({"accountId": account, "ids": ids, "properties": ["id", "@type", "title", "description", "start", "duration", "due",
+                "timeZone", "showWithoutTime", "progress", "priority", "calendarIds", "recurrenceRule", "recurrenceRules", "recurrenceOverrides", "iCalendar"]}),
         );
         let list = c.c().call(r).await?.get::<GetResponse<Value>>(&g)?.list;
         out.extend(
@@ -428,10 +494,10 @@ impl MailServer {
             let (tasks, _) = tasks_in(&c, &cal.account, None).await?;
             let same = tasks.iter().find(|t| {
                 !is_done(t)
-                    && due(t) == when
+                    && same_due(due(t).as_ref(), when.as_ref())
                     && t["title"]
                         .as_str()
-                        .is_some_and(|x| x.trim().eq_ignore_ascii_case(title))
+                        .is_some_and(|x| x.trim().to_lowercase() == title.to_lowercase())
             });
             if let Some(same) = same {
                 return json(&json!({
@@ -445,8 +511,8 @@ impl MailServer {
         entry.insert("@type".into(), "Task".into());
         entry.insert("calendarIds".into(), json!({cal.id.clone(): true}));
         entry.insert("title".into(), title.into());
-        if when.is_some() {
-            set_due(&mut entry, when.as_ref());
+        if let Some(when) = &when {
+            set_due(&mut entry, when);
         }
         if let Some(desc) = given(&input.description) {
             entry.insert("description".into(), desc.into());
@@ -463,7 +529,8 @@ impl MailServer {
         )
     }
 
-    /// Needs no approval: nothing is lost, and it is undone by the same tool.
+    /// Needs no approval: the same tool opens the task again. Only how far a started task had come
+    /// is lost then. A repeating task is refused, because it is one entry for all dates.
     pub(super) async fn complete_task(
         &self,
         d: &mut Dialog<'_>,
@@ -476,12 +543,24 @@ impl MailServer {
         // All are looked up first, so that a wrong id changes nothing.
         let mut tasks = Vec::new();
         for id in &input.ids {
-            tasks.push(task(&c, id).await?);
+            let t = task(&c, id).await?;
+            if !all_occurrences(&t).is_empty() {
+                return Err(Stop::msg(format!(
+                    "the task {} repeats, and marking it here would mark every date: nothing was done. The user can mark a single date in their own program",
+                    named(t["title"].as_str().unwrap_or_default())
+                )));
+            }
+            tasks.push(t);
         }
         let names = calendar_names(&c).await?;
         let mut out = Vec::new();
         for (id, t) in input.ids.iter().zip(tasks) {
-            if is_done(&t) != input.done {
+            let as_wanted = if input.done {
+                t["progress"].as_str() == Some("completed")
+            } else {
+                !is_done(&t)
+            };
+            if !as_wanted {
                 let (progress, percent) = if input.done {
                     ("completed", json!(100))
                 } else {
@@ -490,9 +569,18 @@ impl MailServer {
                 let mut patch = Map::new();
                 patch.insert("progress".into(), progress.into());
                 patch.insert("percentComplete".into(), percent);
-                c.update(id, patch).await?;
+                // One that fails does not hide what became of the others.
+                if let Err(e) = c.update(id, patch).await {
+                    let mut v = task_view(&t, &names, false);
+                    v["error"] = e.text().into();
+                    out.push(v);
+                    continue;
+                }
             }
-            out.push(task_view(&c.event(id).await?, &names, false));
+            out.push(match c.event(id).await {
+                Ok(t) => task_view(&t, &names, false),
+                Err(e) => json!({"id": id, "done": input.done, "note": format!("saved, but reading it again failed: {}", e.text())}),
+            });
         }
         json(&json!({"account": c.acct.email, "tasks": out}))
     }
@@ -512,10 +600,10 @@ impl MailServer {
             patch.insert("title".into(), t.trim().into());
         }
         match &input.due {
-            Some(s) if s.trim().is_empty() => set_due(&mut patch, None),
+            Some(s) if s.trim().is_empty() => change_due(&old, &mut patch, None)?,
             Some(s) => {
                 let zone = given(&input.time_zone).or(old["timeZone"].as_str());
-                set_due(&mut patch, Some(&parse_due(s, zone)?));
+                change_due(&old, &mut patch, Some(parse_due(s, zone)?))?;
             }
             None if input.time_zone.is_some() => {
                 return Err(Stop::msg("time_zone needs due"));
@@ -536,8 +624,9 @@ impl MailServer {
         }
         if super::policy::LOCKED {
             let msg = format!(
-                "Change the task {}?{}\n{changes}",
+                "Change the task {}{}?{}\n{changes}",
                 named(old["title"].as_str().unwrap_or_default()),
+                all_occurrences(&old),
                 readers(&c.read_by_others().await?, &old, "calendarIds"),
             );
             d.approve("confirm_update_task", &msg, "Changing a task")
@@ -570,7 +659,7 @@ mod tests {
     #[test]
     fn a_day_is_late_when_it_is_over() {
         let mut entry = Map::new();
-        set_due(&mut entry, Some(&parse_due("2027-01-12", None).unwrap()));
+        set_due(&mut entry, &parse_due("2027-01-12", None).unwrap());
         let day = due(&Value::Object(entry)).unwrap();
         assert!(day.all_day);
         let at = |zone| jscal::utc_string(&late_from(&day, zone).unwrap());
@@ -578,13 +667,47 @@ mod tests {
         assert_eq!(at(Some("Europe/Berlin")), "2027-01-12T23:00:00Z");
     }
 
-    #[test]
-    fn removing_a_due_date_removes_all_of_it() {
+    fn changed(old: Value, due: Option<Start>) -> Result<Value, Stop> {
         let mut patch = Map::new();
-        set_due(&mut patch, None);
+        change_due(&old, &mut patch, due)?;
+        Ok(patch.into())
+    }
+
+    #[test]
+    fn a_due_date_alone_takes_its_zone_with_it() {
+        let old = json!({"due": "2027-01-12T10:00:00", "timeZone": "Europe/Berlin"});
         assert_eq!(
-            Value::Object(patch),
+            changed(old, None).unwrap(),
             json!({"due": null, "timeZone": null, "showWithoutTime": false})
         );
+    }
+
+    #[test]
+    fn the_start_stays_when_the_due_date_changes() {
+        let old =
+            json!({"start": "2027-01-10T10:00:00", "duration": "P1D", "timeZone": "Europe/Berlin"});
+        assert_eq!(due(&old).unwrap().local_string(), "2027-01-11T10:00:00");
+        assert_eq!(
+            changed(old.clone(), None).unwrap(),
+            json!({"due": null, "duration": null})
+        );
+        let utc = parse_due("2027-01-12T10:00:00Z", None).unwrap();
+        assert_eq!(
+            changed(old.clone(), Some(utc)).unwrap(),
+            json!({"due": "2027-01-12T11:00:00", "duration": null})
+        );
+        for wrong in ["2027-01-12", "2027-01-09T10:00"] {
+            let due = parse_due(wrong, Some("Europe/Berlin")).unwrap();
+            assert!(changed(old.clone(), Some(due)).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn equal_due_dates() {
+        let at = |s| parse_due(s, Some("Europe/Berlin")).unwrap();
+        let utc = parse_due("2027-01-12T09:00:00Z", None).unwrap();
+        assert!(same_due(Some(&at("2027-01-12T10:00")), Some(&utc)));
+        assert!(!same_due(Some(&at("2027-01-12T11:00")), Some(&utc)));
+        assert!(!same_due(None, Some(&utc)) && same_due(None, None));
     }
 }

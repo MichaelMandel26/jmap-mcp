@@ -423,7 +423,14 @@ def main():
     assert "They are not told" in asked[-1], asked[-1]
     print("ok: events with others need the user")
 
-    # Tasks.
+    # Tasks, also as another program writes them.
+    def put_task(name, more):
+        body = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:t", "BEGIN:VTODO", f"UID:{name}", "DTSTAMP:20261201T080000Z", f"SUMMARY:{name}",
+            *more, "END:VTODO", "END:VCALENDAR", ""])
+        r = urllib.request.Request(f"{base}/dav/cal/{urllib.parse.quote(OWNER)}/default/{name}.ics", method="PUT", data=body.encode())
+        r.add_header("Authorization", "Basic " + base64.b64encode(f"{OWNER}:{PW}".encode()).decode())
+        r.add_header("Content-Type", "text/calendar")
+        opener.open(r, timeout=20).read()
     new = lambda **k: ok(m.call("create_task", k))
     tax = new(title="Taxes", due="2027-02-01T10:00", time_zone="Europe/Berlin", priority="high", description="form")["task"]
     assert new(title="taxes", due="2027-02-01T10:00", time_zone="Europe/Berlin")["created"] is False
@@ -444,6 +451,27 @@ def main():
     assert "due" not in r and r["priority"] == "low" and "due: remove" in asked[-1], (r, asked[-1])
     ok(u.call("delete_event", {"ids": [old]}, on_request=answer(True)))
     assert 'task "Late"' in asked[-1] and "Late" not in json.dumps(listed()), asked[-1]
+    for name, more in (("Water", ["DUE:20270111T100000Z", "RRULE:FREQ=WEEKLY"]), ("Report", ["DTSTART:20270110T100000Z", "DUE:20270111T100000Z"])):
+        put_task(name, more)
+    water, report = (listed(text=t)[0] for t in ("Water", "Report"))
+    assert water["recurrence"] == "weekly" and "10:00" in report["start"], (water, report)
+    refused(m.call("complete_task", {"ids": [report["id"], water["id"]]}), "repeats")
+    put_task("Bins", ["DTSTART:20270110T100000Z", "DUE:20270111T100000Z", "RRULE:FREQ=WEEKLY"])
+    refused(m.call("complete_task", {"ids": [listed(text="Bins")[0]["id"]]}), "repeats")
+    assert not listed(text="Report")[0]["done"]
+    ok(u.call("update_task", {"id": report["id"], "due": "2027-01-12T10:00", "time_zone": "Europe/Berlin"}, on_request=answer(True)))
+    r = listed(text="Report")[0]
+    assert r["due"] == "2027-01-12T09:00" and r["start"] == report["start"], r
+    ok(u.call("update_task", {"id": report["id"], "due": ""}, on_request=answer(True)))
+    r = listed(text="Report")[0]
+    assert "due" not in r and r["start"] == report["start"], r
+    r = jmap(base, OWNER, PW, ("Calendar/set", {"accountId": acct, "create": {"w": {"name": "Work"}}}))[0]
+    assert r.get("created"), r
+    ok(m.call("create_task", {"title": "Slides", "due": "2027-01-15", "calendar": "Work"}))
+    ok(m.call("create_event", {"title": "Standup", "start": "2027-01-15T09:00", "time_zone": "Etc/UTC", "calendar": "Work"}))
+    assert [t["title"] for t in listed(calendar="Work")] == ["Slides"], listed(calendar="Work")
+    r = ok(m.call("search_events", {"calendar": "Work", "after": "2027-01-01", "before": "2027-02-01"}))["events"]
+    assert sorted(e["title"] for e in r) == ["Slides", "Standup"], r
     print("ok: tasks can be listed, added and done, and changed with the user's yes")
 
     # A calendar that others read is a way out for the content of mail.

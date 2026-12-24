@@ -38,8 +38,8 @@ shared is seen by those it is shared with.
 
 Tasks are kept in the calendars, where programs that speak CalDAV see them too (Stalwart keeps them as VTODO).
 `list_tasks`, `create_task`, `complete_task` and `update_task` are this fork's own; `delete_event` deletes tasks as well.
-Two limits: tasks that repeat cannot be made here, and Stalwart does not say over JMAP that a task made elsewhere
-repeats, so marking one as done ends the whole series.
+Tasks that repeat can be made only in another program. They are shown here, but not marked as done, because that
+would mark every date. A task finished in another program and opened again here may keep its old completion date.
 
 ### The app password
 
