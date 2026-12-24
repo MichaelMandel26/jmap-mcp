@@ -453,6 +453,19 @@ impl CalContext {
                 None => by_account.push((a, vec![id])),
             }
         }
+        let mut out = Vec::new();
+        // Two calls for each account; servers take 16 in one request.
+        for accounts in by_account.chunks(8) {
+            self.events_in(accounts, &mut out).await?;
+        }
+        Ok(out)
+    }
+
+    async fn events_in(
+        &self,
+        by_account: &[(String, Vec<String>)],
+        out: &mut Vec<Value>,
+    ) -> anyhow::Result<()> {
         let mut r = Request::new();
         let calls: Vec<(String, String, String)> = by_account
             .iter()
@@ -469,11 +482,7 @@ impl CalContext {
                 )
             })
             .collect();
-        if calls.is_empty() {
-            return Ok(vec![]);
-        }
         let resp = self.c().call(r).await?;
-        let mut out = Vec::new();
         for (a, g, rest) in calls {
             let rest = resp.get::<GetResponse<Value>>(&rest)?.list;
             for mut ev in resp.get::<GetResponse<Value>>(&g)?.list {
@@ -485,7 +494,7 @@ impl CalContext {
                 out.push(self.show_event(&a, ev));
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub async fn event(&self, id: &str) -> Result<Value, Stop> {
@@ -685,15 +694,19 @@ fn untranslated_recurrence(ev: &Value) -> Option<String> {
         })
 }
 
+/// How an entry repeats, also when it does so only on single dates.
+pub(super) fn repetition(ev: &Value) -> Option<String> {
+    recurrence_text(ev).or_else(|| {
+        let dates = ev["recurrenceOverrides"].as_object();
+        dates
+            .is_some_and(|d| !d.is_empty())
+            .then(|| "on several dates".into())
+    })
+}
+
 /// For a question about an event: that it covers all of a series, not only the date shown.
 pub(super) fn all_occurrences(ev: &Value) -> String {
-    recurrence_text(ev)
-        .or_else(|| {
-            let dates = ev["recurrenceOverrides"].as_object();
-            dates
-                .is_some_and(|d| !d.is_empty())
-                .then(|| "on several dates".into())
-        })
+    repetition(ev)
         .map(|r| format!(", all occurrences: {}", quoted(&r)))
         .unwrap_or_default()
 }

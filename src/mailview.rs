@@ -79,6 +79,8 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mailboxes: Vec<String>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub attachments: usize,
@@ -106,6 +108,8 @@ pub struct Message {
     pub mailboxes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub received_at: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -187,6 +191,24 @@ pub fn flags(kw: &HashMap<String, bool>) -> Vec<String> {
     out
 }
 
+/// Whether a keyword means something to mail servers or programs, so that it is not a label. Some
+/// programs mark spam without the $.
+pub fn reserved_keyword(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k.starts_with(['$', '\\']) || matches!(&*k, "junk" | "nonjunk" | "notjunk")
+}
+
+/// The labels of an email: the keywords that people and their programs chose.
+pub fn labels(kw: &HashMap<String, bool>) -> Vec<String> {
+    let mut out: Vec<String> = kw
+        .iter()
+        .filter(|(k, set)| **set && !reserved_keyword(k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    out.sort();
+    out
+}
+
 /// Maps the mailbox ids of an email to mailbox paths.
 pub fn mailbox_names(ids: &HashMap<String, bool>, names: &HashMap<String, String>) -> Vec<String> {
     let mut out: Vec<String> = ids
@@ -220,6 +242,7 @@ pub fn summarize(e: &Email, mailboxes: &HashMap<String, String>) -> Summary {
         subject: e.subject.clone().unwrap_or_default(),
         preview: e.preview.clone().unwrap_or_default(),
         flags: flags(&e.keywords),
+        labels: labels(&e.keywords),
         mailboxes: mailbox_names(&e.mailbox_ids, mailboxes),
         attachments: if n_att == 0 && e.has_attachment {
             1
@@ -256,6 +279,7 @@ pub fn full(e: &Email, mailboxes: &HashMap<String, String>, max_chars: usize) ->
         thread: e.thread_id.clone().unwrap_or_default(),
         mailboxes: mailbox_names(&e.mailbox_ids, mailboxes),
         flags: flags(&e.keywords),
+        labels: labels(&e.keywords),
         received_at: date(e.received_at.as_ref()),
         sent_at: date(e.sent_at.as_ref()),
         from: addresses(e.from.as_ref()),
@@ -365,6 +389,8 @@ mod tests {
         let kw = HashMap::from([("$seen".to_string(), true), ("$flagged".to_string(), true)]);
         assert_eq!(flags(&kw), vec!["flagged"]);
         assert_eq!(flags(&HashMap::new()), vec!["unread"]);
+        let kw = ["$seen", "work", "$junk", "NonJunk", "home"].map(|k| (k.to_string(), true));
+        assert_eq!(labels(&HashMap::from(kw)), vec!["home", "work"]);
     }
 
     #[test]

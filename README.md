@@ -39,7 +39,14 @@ shared is seen by those it is shared with.
 Tasks are kept in the calendars, where programs that speak CalDAV see them too (Stalwart keeps them as VTODO).
 `list_tasks`, `create_task`, `complete_task` and `update_task` are this fork's own; `delete_event` deletes tasks as well.
 Tasks that repeat can be made only in another program. They are shown here, but not marked as done, because that
-would mark every date. A task finished in another program and opened again here may keep its old completion date.
+would mark every date. Stalwart's JMAP has no completion date: a task finished here has none, and one
+finished in another program and opened again here may keep its old one.
+
+### Labels
+
+`update_emails` adds and removes labels, and `search_emails` finds emails by label. A label is an IMAP keyword. Other
+programs may show it only once they know a tag of that name. Keywords that begin with `$`, and `junk` and its opposites,
+stay out of reach, because mail servers and programs give them a meaning, such as spam.
 
 ### The app password
 
@@ -113,11 +120,11 @@ All of them serve MCP at `https://<your host>/mcp`.
 |---|---|
 | `list_accounts` | Connected accounts; choose the default |
 | `list_mailboxes` | Folders with paths, roles and counts |
-| `search_emails` | Search by text, sender, recipient, subject, folder, dates, flags, attachments |
+| `search_emails` | Search by text, sender, recipient, subject, folder, dates, flags, label, attachments |
 | `get_email`, `get_thread` | Full message or conversation, HTML converted to text |
 | `get_attachment` | Text inline, images as images, a PDF as its text (a scan as the file itself), larger files as a short-lived signed link |
 | `archive_attachment` | Copies an attachment into an S3 bucket under the SHA-256 of its bytes (the bytes never pass through the assistant) and returns its address, `s3://<bucket>/<sha256>.<ext>`. Offered only when an archive is configured |
-| `update_emails` | Mark read/unread, flag/unflag |
+| `update_emails` | Mark read/unread, flag/unflag, add and remove labels |
 | `move_emails`, `create_folder` | Organize mail |
 | `delete_emails` | Move to trash, or delete permanently after confirmation |
 | `create_draft` | New message, reply or reply-all, with attachments |
