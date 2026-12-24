@@ -125,8 +125,10 @@ def deliver(base, acct, mails):
     emails = {}
     for i, (subject, body, cal) in enumerate(mails):
         head = f"From: Carol <carol@example.org>\r\nTo: {OWNER}\r\nSubject: {subject}\r\nMessage-ID: <m{i}@example.org>\r\nMIME-Version: 1.0\r\n"
-        msg = head + (f"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{body}\r\n--b\r\nContent-Type: {'text/vcard' if 'VCARD' in cal else 'text/calendar; method=REQUEST'}; name=i\r\n"
-                      f"Content-Disposition: attachment; filename=i\r\n\r\n{cal}--b--\r\n" if cal else f"Content-Type: text/plain\r\n\r\n{body}\r\n")
+        files = [cal] if isinstance(cal, str) else cal or []
+        parts = "".join(f"--b\r\nContent-Type: {'text/vcard' if 'VCARD' in f else 'text/calendar; method=REQUEST'}; name=i\r\n"
+                        f"Content-Disposition: attachment; filename=i\r\n\r\n{f}" for f in files)
+        msg = head + f"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{body}\r\n{parts}--b--\r\n"
         blob = req(f"{base}/jmap/upload/{acct}/", OWNER, PW, raw=msg.encode(), ctype="message/rfc822")["blobId"]
         emails[str(i)] = {"blobId": blob, "mailboxIds": {inbox: True}}
     r = jmap(base, OWNER, PW, ("Email/import", {"accountId": acct, "emails": emails}))[0]
@@ -229,7 +231,10 @@ def main():
         ("Nameless", "No UID", ics(vevent("Nameless", "20270501T100000Z", uid=None))),
         ("For Bob", "Two new", ics(vevent("Bob 1", "20270601T100000Z", uid="bob-1"), vevent("Bob 2", "20270602T100000Z", uid="bob-2"))),
         ("Card", "One with an address twice, one without any", vcf(["FN:Dan", "EMAIL;TYPE=home:dan@x.test", "EMAIL;TYPE=work:Dan@x.test"], ["FN:Dora"])),
-        ("Long", "Two long changes", ics(vevent("Trip", "20270112T100000Z", "SEQUENCE:9|DESCRIPTION:" + "a" * 6000), vevent("Second", "20270203T100000Z", "SEQUENCE:9|DESCRIPTION:" + "b" * 6000, uid="trip-0@example.org")))])
+        ("Long", "Two long changes", ics(vevent("Trip", "20270112T100000Z", "SEQUENCE:9|DESCRIPTION:" + "a" * 6000), vevent("Second", "20270203T100000Z", "SEQUENCE:9|DESCRIPTION:" + "b" * 6000, uid="trip-0@example.org"))),
+        # Two files: a series, and the cancellation of one of its dates.
+        ("Series", "One date less", [ics(vevent("Choir", "20270107T100000Z", "RRULE:FREQ=WEEKLY", uid="choir@example.org")),
+            ics(vevent("Choir", "20270114T100000Z", "RECURRENCE-ID:20270114T100000Z|STATUS:CANCELLED", uid="choir@example.org")).replace("METHOD:REQUEST", "METHOD:CANCEL")])])
 
     # An app password with any permission too many stops the server at once.
     for name, f in (("full", full), ("smtp", app_password(base, "smtp", SAFE + ["emailSend"])[0])):
@@ -397,6 +402,10 @@ def main():
     for want in (["created", "created"], ["exists", "exists"]):
         got = [x["action"] for x in ok(m.call("import_from_email", {"email_id": mails[10]}))["results"]]
         assert got == want, got
+    for want in (["created", "skipped"], ["skipped", "unchanged"]):
+        got = sorted(x["action"] for x in ok(m.call("import_from_email", {"email_id": mails[12]}))["results"])
+        assert got == want, got
+    wait(lambda: 1 / (days("Choir") == 8), 15)
     # What does not fit in one question waits for the next.
     for want in (["not_changed", "updated"], ["unchanged", "updated"]):
         got = sorted(x["action"] for x in ok(u.call("import_from_email", {"email_id": mails[11]}, on_request=answer(True)))["results"])

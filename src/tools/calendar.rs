@@ -655,6 +655,12 @@ fn recurrence_text(ev: &Value) -> Option<String> {
 /// For a question about an event: that it covers all of a series, not only the date shown.
 pub(super) fn all_occurrences(ev: &Value) -> String {
     recurrence_text(ev)
+        .or_else(|| {
+            let dates = ev["recurrenceOverrides"].as_object();
+            dates
+                .is_some_and(|d| !d.is_empty())
+                .then(|| "on several dates".into())
+        })
         .map(|r| format!(", all occurrences: {}", quoted(&r)))
         .unwrap_or_default()
 }

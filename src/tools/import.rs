@@ -309,7 +309,12 @@ impl MailServer {
                 }
                 for (i, mut ev) in events.into_iter().enumerate() {
                     ensure_uid(&mut ev, &part.blob_id, i);
-                    found.push(ev);
+                    match not_an_event(&ev) {
+                        Some(reason) => steps
+                            .push(Step::Report(json!({"kind": "event", "action": "skipped",
+                            "reason": reason, "title": ev["title"], "start": ev["start"]}))),
+                        None => found.push(ev),
+                    }
                 }
             }
             let newest = newest(&found);
@@ -384,7 +389,7 @@ impl MailServer {
                 asking = true;
             } else {
                 undone["reason"] = if asking {
-                    "there was no room for this in the question: import the email again to ask the user about it"
+                    "there was no room for this in the question: import the email again once this is settled, or tell the user"
                 } else {
                     "this is too long to show the user, who has to approve it"
                 }
@@ -438,6 +443,20 @@ impl MailServer {
 
 /// Left free in a question for the line about what happens without it.
 const OTHERS_ROOM: usize = 200;
+
+/// Why something in a calendar file is not an event of its own. It has the UID of the event it is
+/// about, and must not take its place.
+fn not_an_event(ev: &Value) -> Option<&'static str> {
+    if !ev["recurrenceId"].is_null() {
+        return Some(
+            "this changes or cancels one date of a repeating event, which cannot be imported: tell the user",
+        );
+    }
+    let reply = ev["method"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case("reply"));
+    reply.then_some("this is a reply to an invitation, not an event")
+}
 
 /// Which of these events to use when some have the same UID, by position: the highest version, and
 /// of equal ones a cancellation, then the last.
@@ -699,11 +718,6 @@ async fn plan_event(
                 "title": ev["title"]}),
             ));
         }
-        if method.as_deref() == Some("reply") {
-            return Ok(Step::Report(
-                json!({"kind": "event", "action": "skipped", "reason": "this is a reply to an invitation, not an event", "title": ev["title"]}),
-            ));
-        }
         ev["calendarIds"] = json!({calendar.id.clone(): true});
         if ev.get("@type").is_none() {
             ev["@type"] = "Event".into();
@@ -782,6 +796,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("b2", Kind::Calendar), ("b3", Kind::Contact)]
         );
+    }
+
+    #[test]
+    fn replies_and_single_dates_are_not_events() {
+        assert!(not_an_event(&json!({"uid": "a", "method": "request"})).is_none());
+        assert!(not_an_event(&json!({"uid": "a", "method": "REPLY"})).is_some());
+        let one = json!({"uid": "a", "method": "cancel", "recurrenceId": "2027-01-12T10:00:00"});
+        assert!(not_an_event(&one).is_some());
     }
 
     #[test]
