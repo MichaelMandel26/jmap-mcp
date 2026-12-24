@@ -191,12 +191,18 @@ pub fn flags(kw: &HashMap<String, bool>) -> Vec<String> {
     out
 }
 
-/// The labels of an email: the keywords that people and their programs chose. Those that begin
-/// with $ mean something to mail servers and programs.
+/// Whether a keyword means something to mail servers or programs, so that it is not a label. Some
+/// programs mark spam without the $.
+pub fn reserved_keyword(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k.starts_with(['$', '\\']) || matches!(&*k, "junk" | "nonjunk" | "notjunk")
+}
+
+/// The labels of an email: the keywords that people and their programs chose.
 pub fn labels(kw: &HashMap<String, bool>) -> Vec<String> {
     let mut out: Vec<String> = kw
         .iter()
-        .filter(|(k, set)| **set && !k.starts_with(['$', '\\']))
+        .filter(|(k, set)| **set && !reserved_keyword(k))
         .map(|(k, _)| k.clone())
         .collect();
     out.sort();
@@ -383,7 +389,7 @@ mod tests {
         let kw = HashMap::from([("$seen".to_string(), true), ("$flagged".to_string(), true)]);
         assert_eq!(flags(&kw), vec!["flagged"]);
         assert_eq!(flags(&HashMap::new()), vec!["unread"]);
-        let kw = ["$seen", "work", "$junk", "home"].map(|k| (k.to_string(), true));
+        let kw = ["$seen", "work", "$junk", "NonJunk", "home"].map(|k| (k.to_string(), true));
         assert_eq!(labels(&HashMap::from(kw)), vec!["home", "work"]);
     }
 

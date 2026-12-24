@@ -44,9 +44,9 @@ finished in another program and opened again here may keep its old one.
 
 ### Labels
 
-`update_emails` adds and removes labels, and `search_emails` finds emails by label. A label is an IMAP keyword, which
-programs such as Thunderbird show as a tag. Keywords that begin with `$` stay out of reach, because mail servers and
-programs give them a meaning, such as spam. Thunderbird's own five tags are among them, tags made there are not.
+`update_emails` adds and removes labels, and `search_emails` finds emails by label. A label is an IMAP keyword. Other
+programs may show it only once they know a tag of that name. Keywords that begin with `$`, and `junk` and its opposites,
+stay out of reach, because mail servers and programs give them a meaning, such as spam.
 
 ### The app password
 

@@ -240,7 +240,8 @@ def main():
         ("Series", "One date less", [ics(vevent("Choir", "20270107T100000Z", "RRULE:FREQ=WEEKLY", uid="choir@example.org")),
             ics(vevent("Choir", "20270114T100000Z", "RECURRENCE-ID:20270114T100000Z|STATUS:CANCELLED", uid="choir@example.org")).replace("METHOD:REQUEST", "METHOD:CANCEL")]),
         ("Tasks", "Two new", ics(vtodo("Pay", "DTSTART:20270110T100000Z", "DURATION:P1D"), vtodo("Sweep", "DUE:20270111T100000Z", "RRULE:FREQ=WEEKLY"))),
-        ("Tasks again", "Changed, and an event in the place of a task", ics(vtodo("Pay", "SEQUENCE:1", "DTSTART:20270110T100000Z", "DUE:20270113T100000Z"), vevent("Water", "20270111T100000Z", uid="Water")))])
+        ("Tasks again", "Changed, and an event in the place of a task", ics(vtodo("Pay", "SEQUENCE:1", "DTSTART:20270110T100000Z", "DUE:20270113T100000Z"), vevent("Water", "20270111T100000Z", uid="Water"))),
+        ("Tasks changed", "Gives a start to a task without one", ics(vtodo("Water", "SEQUENCE:3", "DTSTART:20270110T100000Z", "DUE:20270112T100000Z")))])
 
     # An app password with any permission too many stops the server at once.
     for name, f in (("full", full), ("smtp", app_password(base, "smtp", SAFE + ["emailSend"])[0])):
@@ -493,6 +494,8 @@ def main():
     pay = listed(text="Pay")[0]
     raw = jmap(base, OWNER, PW, ("CalendarEvent/get", {"accountId": acct, "ids": [pay["id"]]}))[0]["list"][0]
     assert raw["due"] == "2027-01-13T10:00:00" and not raw.get("duration"), raw
+    got = ok(u.call("import_from_email", {"email_id": mails[15]}, on_request=answer(True)))["results"][0]
+    assert got["action"] == "skipped" and "without a start" in got["reason"], got
     print("ok: tasks can be listed, added and done, and changed with the user's yes")
 
     # A calendar that others read is a way out for the content of mail.

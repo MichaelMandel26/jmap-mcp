@@ -721,6 +721,14 @@ mod tests {
     }
 
     #[test]
+    fn a_task_on_single_dates_shows_that_it_repeats() {
+        let task =
+            json!({"@type": "Task", "id": "a", "recurrenceOverrides": {"2027-01-10T10:00:00": {}}});
+        let view = task_view(&task, &HashMap::new(), false);
+        assert_eq!(view["recurrence"], "on several dates");
+    }
+
+    #[test]
     fn equal_due_dates() {
         let at = |s| parse_due(s, Some("Europe/Berlin")).unwrap();
         let utc = parse_due("2027-01-12T09:00:00Z", None).unwrap();

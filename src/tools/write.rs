@@ -28,7 +28,7 @@ pub fn tools() -> Vec<Tool> {
         tool::<UpdateInput>(
             "update_emails",
             "Mark emails as read or unread, flagged or unflagged, and add or remove labels. A label is one word such as invoice or to-pay (kept in lower case); emails show the labels they have. An email can have several and stays in its folder.".into(),
-            ToolAnnotations::with_title("Update flags").idempotent(true).destructive(false),
+            ToolAnnotations::with_title("Update flags and labels").idempotent(true).destructive(false),
         ),
         tool::<MoveInput>(
             "move_emails",
@@ -85,14 +85,21 @@ pub struct UpdateInput {
 
 const MAX_LABELS: usize = 20;
 
-/// The keyword for a label. Keywords that begin with $ are left alone: they mark spam, drafts and
-/// the like, and the mail server learns from some of them.
+/// The longest keyword that Stalwart takes.
+const MAX_LABEL: usize = 128;
+
+/// The keyword for a label. Reserved ones are left alone: they mark spam, drafts and the like, and
+/// the mail server learns from some of them.
 pub(super) fn label(name: &str) -> Result<String, Stop> {
     let name = name.trim();
     let word = |c: char| c.is_ascii_graphic() && !"(){]%*\"\\".contains(c);
-    if name.is_empty() || name.len() > 100 || name.starts_with('$') || !name.chars().all(word) {
+    if name.is_empty()
+        || name.len() > MAX_LABEL
+        || mailview::reserved_keyword(name)
+        || !name.chars().all(word)
+    {
         return Err(Stop::msg(format!(
-            "{} cannot be a label: use one word of up to 100 letters a to z, digits, dashes or underscores",
+            "{} cannot be a label: use one word of up to {MAX_LABEL} letters a to z, digits, dashes or underscores, and not junk",
             super::approve::quoted(name)
         )));
     }
@@ -1024,7 +1031,7 @@ mod tests {
     #[test]
     fn labels() {
         assert_eq!(label(" To-Pay ").ok().unwrap(), "to-pay");
-        for bad in ["", "$junk", "\\seen", "two words", "a*", "grün"] {
+        for bad in ["", "$junk", "\\seen", "two words", "a*", "grün", "Junk"] {
             assert!(label(bad).is_err(), "{bad}");
         }
         let l = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
